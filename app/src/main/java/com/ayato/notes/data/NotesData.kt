@@ -5,17 +5,21 @@ import androidx.room3.ColumnInfo
 import androidx.room3.Dao
 import androidx.room3.Database
 import androidx.room3.Entity
+import androidx.room3.ForeignKey
+import androidx.room3.Index
 import androidx.room3.Insert
 import androidx.room3.OnConflictStrategy
 import androidx.room3.PrimaryKey
 import androidx.room3.Query
 import androidx.room3.Room
 import androidx.room3.RoomDatabase
+import androidx.room3.Transaction
 import androidx.room3.migration.Migration
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.async.executeSQL
 import androidx.sqlite.driver.AndroidSQLiteDriver
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -31,6 +35,8 @@ enum class NoteColor(val key: Int, val label: String) {
         fun fromKey(key: Int): NoteColor = entries.firstOrNull { it.key == key } ?: DEFAULT
     }
 }
+
+const val DEFAULT_TAG_COLOR_ARGB: Long = 0xFF607D8BL
 
 @Entity(tableName = "notes")
 data class NoteEntity(
@@ -50,6 +56,46 @@ data class NoteEntity(
     val colorKey: Int = NoteColor.DEFAULT.key
 )
 
+@Entity(tableName = "tags", indices = [Index(value = ["name"], unique = true)])
+data class TagEntity(
+    @PrimaryKey(autoGenerate = true)
+    val id: Long = 0,
+    val name: String,
+    @ColumnInfo(name = "color_argb", defaultValue = "4284513675")
+    val colorArgb: Long = DEFAULT_TAG_COLOR_ARGB
+)
+
+@Entity(
+    tableName = "note_tags",
+    primaryKeys = ["note_id", "tag_id"],
+    indices = [Index(value = ["tag_id"])],
+    foreignKeys = [
+        ForeignKey(
+            entity = NoteEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["note_id"],
+            onDelete = ForeignKey.CASCADE
+        ),
+        ForeignKey(
+            entity = TagEntity::class,
+            parentColumns = ["id"],
+            childColumns = ["tag_id"],
+            onDelete = ForeignKey.CASCADE
+        )
+    ]
+)
+data class NoteTagCrossRef(
+    @ColumnInfo(name = "note_id") val noteId: Long,
+    @ColumnInfo(name = "tag_id") val tagId: Long
+)
+
+data class NoteTagAssignment(
+    @ColumnInfo(name = "note_id") val noteId: Long,
+    @ColumnInfo(name = "tag_id") val tagId: Long,
+    @ColumnInfo(name = "tag_name") val tagName: String,
+    @ColumnInfo(name = "color_argb") val colorArgb: Long
+)
+
 @Dao
 interface NoteDao {
     @Query("SELECT * FROM notes WHERE is_deleted = 0 ORDER BY is_pinned DESC, updated_at DESC, id DESC")
@@ -61,6 +107,12 @@ interface NoteDao {
         WHERE is_deleted = 0 AND (
             title LIKE '%' || :term || '%' ESCAPE '\'
             OR body LIKE '%' || :term || '%' ESCAPE '\'
+            OR EXISTS (
+                SELECT 1 FROM note_tags
+                INNER JOIN tags ON tags.id = note_tags.tag_id
+                WHERE note_tags.note_id = notes.id
+                AND tags.name LIKE '%' || :term || '%' ESCAPE '\'
+            )
         )
         ORDER BY is_pinned DESC, updated_at DESC, id DESC
         """
@@ -69,6 +121,53 @@ interface NoteDao {
 
     @Query("SELECT * FROM notes WHERE is_deleted = 1 ORDER BY updated_at DESC, id DESC")
     fun observeDeleted(): Flow<List<NoteEntity>>
+
+    @Query("SELECT * FROM tags ORDER BY name COLLATE NOCASE, id")
+    fun observeTags(): Flow<List<TagEntity>>
+
+    @Query("SELECT * FROM tags WHERE id = :id LIMIT 1")
+    suspend fun getTagById(id: Long): TagEntity?
+
+    @Query("SELECT * FROM tags WHERE name = :name COLLATE NOCASE LIMIT 1")
+    suspend fun findTagByName(name: String): TagEntity?
+
+    @Query("SELECT * FROM tags WHERE id IN (:ids)")
+    suspend fun getTagsByIds(ids: List<Long>): List<TagEntity>
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertTag(tag: TagEntity): Long
+
+    @Query("UPDATE tags SET name = :name, color_argb = :colorArgb WHERE id = :id")
+    suspend fun updateTag(id: Long, name: String, colorArgb: Long): Int
+
+    @Query("DELETE FROM tags WHERE id = :id")
+    suspend fun deleteTag(id: Long): Int
+
+    @Query("SELECT tags.* FROM tags INNER JOIN note_tags ON tags.id = note_tags.tag_id WHERE note_tags.note_id = :noteId ORDER BY tags.name COLLATE NOCASE, tags.id")
+    suspend fun getTagsForNote(noteId: Long): List<TagEntity>
+
+    @Query(
+        """
+        SELECT note_tags.note_id AS note_id, tags.id AS tag_id, tags.name AS tag_name, tags.color_argb AS color_argb
+        FROM note_tags INNER JOIN tags ON tags.id = note_tags.tag_id
+        ORDER BY tags.name COLLATE NOCASE, tags.id
+        """
+    )
+    fun observeTagAssignments(): Flow<List<NoteTagAssignment>>
+
+    @Query("DELETE FROM note_tags WHERE note_id = :noteId")
+    suspend fun clearNoteTags(noteId: Long)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertNoteTags(links: List<NoteTagCrossRef>)
+
+    @Transaction
+    suspend fun replaceNoteTags(noteId: Long, tagIds: List<Long>) {
+        clearNoteTags(noteId)
+        if (tagIds.isNotEmpty()) {
+            insertNoteTags(tagIds.distinct().map { tagId -> NoteTagCrossRef(noteId, tagId) })
+        }
+    }
 
     @Query("SELECT * FROM notes WHERE id = :id AND is_deleted = 0 LIMIT 1")
     suspend fun getById(id: Long): NoteEntity?
@@ -106,7 +205,7 @@ interface NoteDao {
     suspend fun emptyRecycleBin(): Int
 }
 
-@Database(entities = [NoteEntity::class], version = 4, exportSchema = true)
+@Database(entities = [NoteEntity::class, TagEntity::class, NoteTagCrossRef::class], version = 5, exportSchema = true)
 abstract class NotesDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
 }
@@ -135,6 +234,25 @@ val MIGRATION_3_4 = object : Migration(3, 4) {
     }
 }
 
+val MIGRATION_4_5 = object : Migration(4, 5) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.executeSQL(
+            "CREATE TABLE IF NOT EXISTS `tags` (`id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL, `name` TEXT NOT NULL, `color_argb` INTEGER NOT NULL DEFAULT 4284513675)"
+        )
+        connection.executeSQL("CREATE UNIQUE INDEX IF NOT EXISTS `index_tags_name` ON `tags` (`name`)")
+        connection.executeSQL(
+            "CREATE TABLE IF NOT EXISTS `note_tags` (`note_id` INTEGER NOT NULL, `tag_id` INTEGER NOT NULL, PRIMARY KEY(`note_id`, `tag_id`), FOREIGN KEY(`note_id`) REFERENCES `notes`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE, FOREIGN KEY(`tag_id`) REFERENCES `tags`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        connection.executeSQL("CREATE INDEX IF NOT EXISTS `index_note_tags_tag_id` ON `note_tags` (`tag_id`)")
+    }
+}
+
+data class Tag(
+    val id: Long? = null,
+    val name: String,
+    val colorArgb: Long = DEFAULT_TAG_COLOR_ARGB
+)
+
 data class Note(
     val id: Long? = null,
     val title: String,
@@ -142,7 +260,8 @@ data class Note(
     val updatedAt: Long,
     val createdAt: Long,
     val isPinned: Boolean = false,
-    val colorKey: Int = NoteColor.DEFAULT.key
+    val colorKey: Int = NoteColor.DEFAULT.key,
+    val tags: List<Tag> = emptyList()
 )
 
 class NoteUnavailableException(id: Long) : IllegalStateException("Note $id is no longer active")
@@ -163,9 +282,13 @@ sealed interface PinChangeResult {
 interface NotesRepository {
     fun observeAll(): Flow<List<Note>>
     fun observeDeleted(): Flow<List<Note>>
+    fun observeTags(): Flow<List<Tag>>
     fun search(term: String): Flow<List<Note>>
     suspend fun getById(id: Long): Note?
     suspend fun upsert(note: Note): Note
+    suspend fun createTag(name: String, colorArgb: Long): Tag
+    suspend fun updateTag(tag: Tag): Tag
+    suspend fun deleteTag(id: Long): Boolean
     suspend fun setPinned(id: Long, isPinned: Boolean): Boolean
     suspend fun changePinned(id: Long, isPinned: Boolean): PinChangeResult
     suspend fun undoPinned(change: PinChange): Boolean
@@ -180,39 +303,76 @@ class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
     private val pinRevisions = mutableMapOf<Long, Long>()
 
     override fun observeAll(): Flow<List<Note>> =
-        dao.observeAll().map { rows -> rows.map(NoteEntity::toNote) }
+        combine(dao.observeAll(), dao.observeTagAssignments()) { rows, assignments ->
+            rows.withTags(assignments)
+        }
 
     override fun observeDeleted(): Flow<List<Note>> =
-        dao.observeDeleted().map { rows -> rows.map(NoteEntity::toNote) }
+        combine(dao.observeDeleted(), dao.observeTagAssignments()) { rows, assignments ->
+            rows.withTags(assignments)
+        }
+
+    override fun observeTags(): Flow<List<Tag>> =
+        dao.observeTags().map { rows -> rows.map(TagEntity::toTag) }
 
     override fun search(term: String): Flow<List<Note>> =
         if (term.isBlank()) {
             kotlinx.coroutines.flow.flowOf(emptyList())
         } else {
-            dao.search(escapeSqlLikeTerm(term.trim())).map { rows -> rows.map(NoteEntity::toNote) }
+            combine(dao.search(escapeSqlLikeTerm(term.trim())), dao.observeTagAssignments()) { rows, assignments ->
+                rows.withTags(assignments)
+            }
         }
 
-    override suspend fun getById(id: Long): Note? = dao.getById(id)?.toNote()
+    override suspend fun getById(id: Long): Note? =
+        dao.getById(id)?.toNote(dao.getTagsForNote(id).map(TagEntity::toTag))
 
     override suspend fun upsert(note: Note): Note = pinMutex.withLock {
         val noteId = note.id
         if (noteId == null) {
             val id = dao.insert(note.toEntity())
+            val tagIds = resolveTagIds(note.tags)
+            if (tagIds.isNotEmpty()) dao.replaceNoteTags(id, tagIds)
             nextPinRevision(id)
-            return@withLock checkNotNull(dao.getById(id)).toNote()
+            return@withLock checkNotNull(dao.getById(id)).toNote(dao.getTagsForNote(id).map(TagEntity::toTag))
         }
 
         val existing = dao.getById(noteId) ?: throw NoteUnavailableException(noteId)
         if (dao.updateActiveContent(noteId, note.title, note.body, note.updatedAt, note.colorKey) == 0) {
             throw NoteUnavailableException(noteId)
         }
+        val requestedTagIds = resolveTagIds(note.tags)
+        val currentTagIds = dao.getTagsForNote(noteId).map(TagEntity::id)
+        if (currentTagIds.toSet() != requestedTagIds.toSet()) {
+            dao.replaceNoteTags(noteId, requestedTagIds)
+        }
         existing.copy(
             title = note.title,
             body = note.body,
             updatedAt = note.updatedAt,
             colorKey = note.colorKey
-        ).toNote()
+        ).toNote(dao.getTagsForNote(noteId).map(TagEntity::toTag))
     }
+
+    override suspend fun createTag(name: String, colorArgb: Long): Tag {
+        val normalizedName = normalizeTagName(name)
+        require(isOpaqueArgb(colorArgb)) { "无效的标签颜色" }
+        check(dao.findTagByName(normalizedName) == null) { "已有同名标签" }
+        val id = dao.insertTag(TagEntity(name = normalizedName, colorArgb = colorArgb))
+        return checkNotNull(dao.getTagById(id)).toTag()
+    }
+
+    override suspend fun updateTag(tag: Tag): Tag {
+        val id = requireNotNull(tag.id) { "标签尚未保存" }
+        val normalizedName = normalizeTagName(tag.name)
+        require(isOpaqueArgb(tag.colorArgb)) { "无效的标签颜色" }
+        val sameNameTag = dao.findTagByName(normalizedName)
+        check(sameNameTag == null || sameNameTag.id == id) { "已有同名标签" }
+        check(dao.updateTag(id, normalizedName, tag.colorArgb) > 0) { "标签已不存在" }
+        return checkNotNull(dao.getTagById(id)).toTag()
+    }
+
+    override suspend fun deleteTag(id: Long): Boolean = dao.deleteTag(id) > 0
 
     override suspend fun setPinned(id: Long, isPinned: Boolean): Boolean = pinMutex.withLock {
         val existing = dao.getById(id) ?: return@withLock false
@@ -271,6 +431,11 @@ class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
         dao.emptyRecycleBin()
     }
 
+    private suspend fun resolveTagIds(tags: List<Tag>): List<Long> {
+        val ids = tags.mapNotNull(Tag::id).distinct()
+        return if (ids.isEmpty()) emptyList() else dao.getTagsByIds(ids).map(TagEntity::id)
+    }
+
     private fun nextPinRevision(id: Long): Long =
         ((pinRevisions[id] ?: 0L) + 1L).also { pinRevisions[id] = it }
 }
@@ -278,14 +443,34 @@ class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
 internal fun escapeSqlLikeTerm(term: String): String =
     term.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
-private fun NoteEntity.toNote() = Note(
+private fun normalizeTagName(name: String): String = name.trim().also {
+    require(it.isNotEmpty()) { "标签名称不能为空" }
+    require(it.length <= 40) { "标签名称不能超过 40 个字符" }
+}
+
+private fun isOpaqueArgb(colorArgb: Long): Boolean = colorArgb in 0xFF000000L..0xFFFFFFFFL
+
+private fun List<NoteEntity>.withTags(assignments: List<NoteTagAssignment>): List<Note> {
+    val tagsByNote = assignments.groupBy(NoteTagAssignment::noteId)
+    return map { row ->
+        val tags = tagsByNote[row.id].orEmpty().map { assignment ->
+            Tag(id = assignment.tagId, name = assignment.tagName, colorArgb = assignment.colorArgb)
+        }
+        row.toNote(tags)
+    }
+}
+
+private fun TagEntity.toTag() = Tag(id = id, name = name, colorArgb = colorArgb)
+
+private fun NoteEntity.toNote(tags: List<Tag> = emptyList()) = Note(
     id = id,
     title = title,
     body = body,
     updatedAt = updatedAt,
     createdAt = createdAt,
     isPinned = isPinned,
-    colorKey = colorKey
+    colorKey = colorKey,
+    tags = tags
 )
 
 private fun Note.toEntity() = NoteEntity(
@@ -301,7 +486,7 @@ private fun Note.toEntity() = NoteEntity(
 class NotesApplication : android.app.Application() {
     val repository: NotesRepository by lazy {
         val database = Room.databaseBuilder<NotesDatabase>(applicationContext, "ayato-notes.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
             .setDriver(AndroidSQLiteDriver())
             .build()
         RoomNotesRepository(database.noteDao())

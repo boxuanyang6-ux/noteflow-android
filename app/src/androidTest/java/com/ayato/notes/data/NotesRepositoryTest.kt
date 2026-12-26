@@ -92,6 +92,41 @@ class NotesRepositoryTest {
     }
 
     @Test
+    fun notesCanHaveMultipleColoredTagsAndDeletingTagsKeepsNotes() = runBlocking {
+        val note = repository.upsert(Note(title = "Tagged note", body = "Keep the note", updatedAt = 30, createdAt = 10))
+        val work = repository.createTag("工作", 0xFF6750A4L)
+        val personal = repository.createTag("个人", 0xFF008577L)
+        assertEquals(0xFF6750A4L, work.colorArgb)
+        assertEquals(0xFF008577L, personal.colorArgb)
+        val id = requireNotNull(note.id)
+
+        val tagged = repository.upsert(note.copy(tags = listOf(work, personal)))
+        assertEquals(setOf(work.id, personal.id), tagged.tags.map(Tag::id).toSet())
+        assertEquals(setOf(work.id, personal.id), repository.observeAll().first().single().tags.map(Tag::id).toSet())
+        assertEquals(listOf(id), repository.search("工作").first().map(Note::id))
+
+        val renamed = repository.updateTag(work.copy(name = "项目", colorArgb = 0xFFD97706L))
+        assertEquals("项目", renamed.name)
+        assertEquals(0xFFD97706L, repository.getById(id)?.tags?.first { it.id == work.id }?.colorArgb)
+
+        assertTrue(repository.deleteTag(requireNotNull(work.id)))
+        val remainingNote = repository.getById(id)
+        assertEquals(id, remainingNote?.id)
+        assertEquals(listOf(personal.id), remainingNote?.tags?.map(Tag::id))
+
+        assertTrue(repository.deleteTag(requireNotNull(personal.id)))
+        assertTrue(repository.getById(id)?.tags.isNullOrEmpty())
+        assertEquals(1, repository.observeAll().first().size)
+    }
+
+    @Test
+    fun tagNamesAreTrimmedAndCaseInsensitiveDuplicatesAreRejected() = runBlocking {
+        val created = repository.createTag("  Work  ", 0xFF607D8BL)
+        assertEquals("Work", created.name)
+        assertTrue(runCatching { repository.createTag("work", 0xFF6750A4L) }.isFailure)
+    }
+
+    @Test
     fun searchUsesSingleCharacterEscapeAndTreatsLikeMetacharactersLiterally() = runBlocking {
         val literal = repository.upsert(
             Note(title = "100%_match\\", body = "", updatedAt = 20, createdAt = 10)

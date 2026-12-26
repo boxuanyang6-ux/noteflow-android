@@ -11,6 +11,7 @@ import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.NoteUnavailableException
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
+import com.ayato.notes.data.Tag
 import com.ayato.notes.data.NotesRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -33,6 +34,8 @@ class NotesViewModel(private val repository: NotesRepository) : ViewModel() {
     val notes: StateFlow<List<Note>> = repository.observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val deletedNotes: StateFlow<List<Note>> = repository.observeDeleted()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val tags: StateFlow<List<Tag>> = repository.observeTags()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private val _searchQuery = MutableStateFlow("")
@@ -101,6 +104,12 @@ class NotesViewModel(private val repository: NotesRepository) : ViewModel() {
     }
 
     suspend fun emptyRecycleBin(): Int = repository.emptyRecycleBin()
+
+    suspend fun createTag(name: String, colorArgb: Long): Tag = repository.createTag(name, colorArgb)
+
+    suspend fun updateTag(tag: Tag): Tag = repository.updateTag(tag)
+
+    suspend fun deleteTag(tag: Tag): Boolean = repository.deleteTag(checkNotNull(tag.id))
 }
 
 enum class SaveStatus { SAVING, SAVED, FAILED }
@@ -113,6 +122,8 @@ data class EditorUiState(
     val createdAt: Long = System.currentTimeMillis(),
     val isPinned: Boolean = false,
     val colorKey: Int = NoteColor.DEFAULT.key,
+    val availableTags: List<Tag> = emptyList(),
+    val selectedTagIds: Set<Long> = emptySet(),
     val version: Long = 0,
     val savedVersion: Long = 0,
     val isLoading: Boolean = false,
@@ -125,8 +136,10 @@ object EditorSavePolicy {
         noteId: Long?,
         title: String,
         body: String,
-        colorKey: Int = NoteColor.DEFAULT.key
-    ): Boolean = noteId != null || title.isNotBlank() || body.isNotBlank() || colorKey != NoteColor.DEFAULT.key
+        colorKey: Int = NoteColor.DEFAULT.key,
+        hasTags: Boolean = false
+    ): Boolean = noteId != null || title.isNotBlank() || body.isNotBlank() ||
+        colorKey != NoteColor.DEFAULT.key || hasTags
 }
 
 class EditorViewModel(
@@ -147,6 +160,16 @@ class EditorViewModel(
     private var debounceJob: Job? = null
 
     init {
+        viewModelScope.launchSafely {
+            repository.observeTags().collect { availableTags ->
+                val current = _uiState.value
+                val validIds = availableTags.mapNotNull(Tag::id).toSet()
+                _uiState.value = current.copy(
+                    availableTags = availableTags,
+                    selectedTagIds = current.selectedTagIds.intersect(validIds)
+                )
+            }
+        }
         if (initialNoteId != null) {
             viewModelScope.launchSafely {
                 try {
@@ -162,6 +185,8 @@ class EditorViewModel(
                             createdAt = note.createdAt,
                             isPinned = note.isPinned,
                             colorKey = note.colorKey,
+                            availableTags = _uiState.value.availableTags,
+                            selectedTagIds = note.tags.mapNotNull(Tag::id).toSet(),
                             isLoading = false,
                             saveStatus = SaveStatus.SAVED
                         )
@@ -196,6 +221,22 @@ class EditorViewModel(
         if (current.colorKey == colorKey) return
         _uiState.value = current.copy(
             colorKey = colorKey,
+            version = current.version + 1,
+            saveStatus = SaveStatus.SAVING
+        )
+        scheduleSave()
+    }
+
+    fun onTagToggled(tagId: Long) {
+        val current = _uiState.value
+        if (current.isLoading || current.loadFailed || current.availableTags.none { it.id == tagId }) return
+        val selected = if (tagId in current.selectedTagIds) {
+            current.selectedTagIds - tagId
+        } else {
+            current.selectedTagIds + tagId
+        }
+        _uiState.value = current.copy(
+            selectedTagIds = selected,
             version = current.version + 1,
             saveStatus = SaveStatus.SAVING
         )
@@ -264,7 +305,8 @@ class EditorViewModel(
                 snapshot.noteId,
                 snapshot.title,
                 snapshot.body,
-                snapshot.colorKey
+                snapshot.colorKey,
+                snapshot.selectedTagIds.isNotEmpty()
             )
         ) {
             _uiState.value = snapshot.copy(savedVersion = snapshot.version, saveStatus = SaveStatus.SAVED)
@@ -283,7 +325,8 @@ class EditorViewModel(
                         updatedAt = now,
                         createdAt = snapshot.createdAt,
                         isPinned = snapshot.isPinned,
-                        colorKey = snapshot.colorKey
+                        colorKey = snapshot.colorKey,
+                        tags = snapshot.availableTags.filter { it.id in snapshot.selectedTagIds }
                     )
                 )
                 val savedId = checkNotNull(saved.id) { "Repository upsert must return a note ID" }
@@ -294,6 +337,7 @@ class EditorViewModel(
                     createdAt = saved.createdAt,
                     isPinned = saved.isPinned,
                     colorKey = saved.colorKey,
+                    selectedTagIds = saved.tags.mapNotNull(Tag::id).toSet(),
                     savedVersion = maxOf(_uiState.value.savedVersion, snapshot.version),
                     saveStatus = if (_uiState.value.version == snapshot.version) SaveStatus.SAVED else SaveStatus.SAVING
                 )
@@ -322,7 +366,8 @@ class EditorViewModel(
                 updatedAt = current.updatedAt,
                 createdAt = current.createdAt,
                 isPinned = current.isPinned,
-                colorKey = current.colorKey
+                colorKey = current.colorKey,
+                tags = current.availableTags.filter { it.id in current.selectedTagIds }
             )
             val wasDeleted = withContext(NonCancellable) { repository.softDelete(id) }
             check(wasDeleted) { "Note is no longer active" }

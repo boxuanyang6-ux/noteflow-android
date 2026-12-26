@@ -181,6 +181,56 @@ class NotesDatabaseMigrationTest {
         }
     }
 
+    @Test
+    fun migrationFromVersionFourCreatesTagTablesAndPreservesNotes() = runBlocking {
+        migrationTestHelper.createDatabase(4).use { connection ->
+            connection.executeSQL(
+                """
+                INSERT INTO notes (id, title, body, updated_at, created_at, is_pinned, is_deleted, color_key)
+                VALUES (23, 'Existing note', 'Keep this content', 500, 100, 1, 0, 3)
+                """.trimIndent()
+            )
+        }
+
+        migrationTestHelper.runMigrationsAndValidate(5, listOf(MIGRATION_4_5)).use { connection ->
+            connection.prepare("SELECT id, title, body, updated_at, created_at, is_pinned, color_key FROM notes").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(23L, statement.getLong(0))
+                assertEquals("Existing note", statement.getText(1))
+                assertEquals("Keep this content", statement.getText(2))
+                assertEquals(500L, statement.getLong(3))
+                assertEquals(100L, statement.getLong(4))
+                assertTrue(statement.getBoolean(5))
+                assertEquals(3L, statement.getLong(6))
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT COUNT(*) FROM tags").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(0L, statement.getLong(0))
+            }
+            connection.prepare("SELECT COUNT(*) FROM note_tags").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(0L, statement.getLong(0))
+            }
+        }
+    }
+
+    @Test
+    fun migrationFromVersionFourSupportsAnEmptyDatabase() = runBlocking {
+        migrationTestHelper.createDatabase(4).close()
+
+        migrationTestHelper.runMigrationsAndValidate(5, listOf(MIGRATION_4_5)).use { connection ->
+            connection.prepare("SELECT COUNT(*) FROM notes").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(0L, statement.getLong(0))
+            }
+            connection.prepare("SELECT COUNT(*) FROM tags").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(0L, statement.getLong(0))
+            }
+        }
+    }
+
     private companion object {
         const val DATABASE_NAME = "noteflow-migration-test.db"
     }

@@ -121,6 +121,7 @@ import com.ayato.notes.data.Note
 import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
+import com.ayato.notes.data.Tag
 import com.ayato.notes.data.NotesRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
@@ -130,8 +131,9 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.util.Locale
 
-internal enum class AppScreen { NOTES, SEARCH, RECYCLE_BIN, EDITOR }
+internal enum class AppScreen { NOTES, SEARCH, RECYCLE_BIN, TAG_MANAGER, EDITOR }
 
 internal data class NoteSection(val label: String, val notes: List<Note>)
 
@@ -144,6 +146,28 @@ internal fun noteSections(notes: List<Note>): List<NoteSection> = buildList {
 
 internal fun filterNotesByColor(notes: List<Note>, colorKey: Int?): List<Note> =
     if (colorKey == null) notes else notes.filter { it.colorKey == colorKey }
+
+internal fun filterNotesByTag(notes: List<Note>, tagId: Long?): List<Note> =
+    if (tagId == null) notes else notes.filter { note -> note.tags.any { it.id == tagId } }
+
+internal fun parseTagColorHex(value: String): Long? {
+    val hex = value.trim().removePrefix("#")
+    if (hex.length != 6 || hex.any { it.digitToIntOrNull(16) == null }) return null
+    return 0xFF000000L or (hex.toLongOrNull(16) ?: return null)
+}
+
+internal fun formatTagColorHex(colorArgb: Long): String =
+    String.format(Locale.ROOT, "#%06X", colorArgb and 0xFFFFFFL)
+
+private fun tagColor(colorArgb: Long): Color = Color(colorArgb.toInt())
+
+private fun tagColorContainer(colorArgb: Long): Color = tagColor(colorArgb).copy(alpha = 0.2f)
+
+private fun tagColorForeground(colorArgb: Long): Color {
+    val color = tagColor(colorArgb)
+    val brightness = color.red * 0.299f + color.green * 0.587f + color.blue * 0.114f
+    return if (brightness > 0.58f) Color(0xFF202124) else color
+}
 
 internal fun editorBackTarget(origin: AppScreen): AppScreen =
     if (origin == AppScreen.SEARCH) AppScreen.SEARCH else AppScreen.NOTES
@@ -430,6 +454,7 @@ fun NotesRoot(repository: NotesRepository) {
                     motionEnabled = motionEnabled,
                     onSearch = { currentScreen = AppScreen.SEARCH },
                     onOpenTrash = { currentScreen = AppScreen.RECYCLE_BIN },
+                    onManageTags = { currentScreen = AppScreen.TAG_MANAGER },
                     onCreate = {
                         editorOrigin = AppScreen.NOTES
                         selectedNoteId = null
@@ -467,6 +492,11 @@ fun NotesRoot(repository: NotesRepository) {
                     onRestore = onRestoreFromTrash,
                     onPermanentlyDelete = onPermanentlyDeleteFromTrash,
                     onEmptyRecycleBin = onEmptyRecycleBin
+                )
+
+                AppScreen.TAG_MANAGER -> TagManagementScreen(
+                    viewModel = notesViewModel,
+                    onBack = { currentScreen = AppScreen.NOTES }
                 )
 
                 AppScreen.EDITOR -> {
@@ -518,15 +548,21 @@ private fun NotesListScreen(
     motionEnabled: Boolean,
     onSearch: () -> Unit,
     onOpenTrash: () -> Unit,
+    onManageTags: () -> Unit,
     onCreate: () -> Unit,
     onOpenNote: (Long) -> Unit,
     onDeleteNote: (Note) -> Unit,
     onSetPinned: (Note, Boolean) -> Unit
 ) {
     val notes by viewModel.notes.collectAsStateWithLifecycle()
+    val tags by viewModel.tags.collectAsStateWithLifecycle()
     var selectedColorKey by rememberSaveable { mutableStateOf<Int?>(null) }
-    val visibleNotes = remember(notes, selectedColorKey) {
-        filterNotesByColor(notes, selectedColorKey)
+    var selectedTagId by rememberSaveable { mutableStateOf<Long?>(null) }
+    val visibleNotes = remember(notes, selectedColorKey, selectedTagId) {
+        filterNotesByTag(filterNotesByColor(notes, selectedColorKey), selectedTagId)
+    }
+    LaunchedEffect(tags, selectedTagId) {
+        if (selectedTagId != null && tags.none { it.id == selectedTagId }) selectedTagId = null
     }
     val listState = rememberLazyListState()
     var fabExpanded by remember { mutableStateOf(true) }
@@ -561,6 +597,13 @@ private fun NotesListScreen(
                             Icon(Icons.Default.Delete, contentDescription = null)
                         }
                         IconButton(
+                            onClick = onManageTags,
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .semantics { contentDescription = "管理标签" }
+                        ) {
+                            Icon(Icons.Default.Edit, contentDescription = null)
+                        }
+                        IconButton(
                             onClick = onSearch,
                             modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
                                 .semantics { contentDescription = "搜索笔记" }
@@ -593,6 +636,37 @@ private fun NotesListScreen(
                         )
                     }
                 }
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 22.dp, vertical = 2.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item(key = "all-note-tags") {
+                        FilterChip(
+                            selected = selectedTagId == null,
+                            onClick = { selectedTagId = null },
+                            label = { Text("全部标签") },
+                            modifier = Modifier.semantics { contentDescription = "清除标签筛选" }
+                        )
+                    }
+                    items(tags, key = { it.id ?: it.name }) { tag ->
+                        FilterChip(
+                            selected = selectedTagId == tag.id,
+                            onClick = { selectedTagId = tag.id },
+                            label = { Text(tag.name) },
+                            leadingIcon = {
+                                Box(
+                                    Modifier.size(10.dp)
+                                        .background(tagColor(tag.colorArgb), CircleShape)
+                                        .border(1.dp, tagColorForeground(tag.colorArgb), CircleShape)
+                                )
+                            },
+                            modifier = Modifier.semantics {
+                                contentDescription = "按标签${tag.name}筛选笔记"
+                                selected = selectedTagId == tag.id
+                            }
+                        )
+                    }
+                }
             }
         },
         floatingActionButton = {
@@ -618,7 +692,7 @@ private fun NotesListScreen(
             )
         }
     ) { innerPadding ->
-        if (visibleNotes.isEmpty() && selectedColorKey == null) {
+        if (visibleNotes.isEmpty() && selectedColorKey == null && selectedTagId == null) {
             EmptyNotesState(
                 modifier = Modifier.fillMaxSize().padding(innerPadding),
                 onCreate = onCreate
@@ -629,9 +703,12 @@ private fun NotesListScreen(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.Center
             ) {
-                Text("这个颜色下还没有笔记", style = MaterialTheme.typography.titleLarge)
+                Text(
+                    if (selectedTagId != null) "这个标签下还没有笔记" else "这个颜色下还没有笔记",
+                    style = MaterialTheme.typography.titleLarge
+                )
                 Spacer(Modifier.height(8.dp))
-                TextButton(onClick = { selectedColorKey = null }) { Text("清除筛选") }
+                TextButton(onClick = { selectedColorKey = null; selectedTagId = null }) { Text("清除筛选") }
             }
         } else {
             LazyColumn(
@@ -760,6 +837,212 @@ private fun RecycleBinScreen(
             dismissButton = {
                 TextButton(onClick = { showEmptyRecycleBinConfirmation = false }) { Text("取消") }
             }
+        )
+    }
+}
+
+@Composable
+private fun TagManagementScreen(viewModel: NotesViewModel, onBack: () -> Unit) {
+    val tags by viewModel.tags.collectAsStateWithLifecycle()
+    val scope = rememberCoroutineScope()
+    var showTagEditor by remember { mutableStateOf(false) }
+    var editingTag by remember { mutableStateOf<Tag?>(null) }
+    var tagName by rememberSaveable { mutableStateOf("") }
+    var colorHex by rememberSaveable { mutableStateOf("#607D8B") }
+    var editorError by remember { mutableStateOf<String?>(null) }
+    var pendingDeleteTag by remember { mutableStateOf<Tag?>(null) }
+    var deleteError by remember { mutableStateOf<String?>(null) }
+    BackHandler(onBack = onBack)
+
+    fun openEditor(tag: Tag? = null) {
+        editingTag = tag
+        tagName = tag?.name.orEmpty()
+        colorHex = tag?.colorArgb?.let(::formatTagColorHex) ?: "#607D8B"
+        editorError = null
+        showTagEditor = true
+    }
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .semantics { contentDescription = "返回笔记列表" }
+                    ) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null) }
+                },
+                title = { Text("标签管理", style = MaterialTheme.typography.titleLarge) },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
+            )
+        },
+        floatingActionButton = {
+            ExtendedFloatingActionButton(
+                onClick = { openEditor() },
+                icon = { Icon(Icons.Default.Add, contentDescription = null) },
+                text = { Text("新建标签") },
+                modifier = Modifier.semantics { contentDescription = "新建标签" }
+            )
+        }
+    ) { innerPadding ->
+        if (tags.isEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(innerPadding).padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text("还没有标签", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                Text("创建标签后，可在编辑器中为笔记添加多个标签。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Spacer(Modifier.height(16.dp))
+                FilledTonalButton(onClick = { openEditor() }) { Text("创建第一个标签") }
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().padding(innerPadding),
+                contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 12.dp, bottom = 100.dp),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                items(tags, key = { it.id ?: it.name }) { tag ->
+                    Card(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = MaterialTheme.shapes.large,
+                        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(
+                                Modifier.size(14.dp)
+                                    .background(tagColor(tag.colorArgb), CircleShape)
+                                    .border(1.dp, tagColorForeground(tag.colorArgb), CircleShape)
+                            )
+                            Spacer(Modifier.width(12.dp))
+                            Text(tag.name, modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleMedium)
+                            IconButton(
+                                onClick = { openEditor(tag) },
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .semantics { contentDescription = "编辑标签 ${tag.name}" }
+                            ) { Icon(Icons.Default.Edit, contentDescription = null) }
+                            IconButton(
+                                onClick = { pendingDeleteTag = tag; deleteError = null },
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .semantics { contentDescription = "删除标签 ${tag.name}" }
+                            ) { Icon(Icons.Default.Delete, contentDescription = null) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (showTagEditor) {
+        AlertDialog(
+            onDismissRequest = { showTagEditor = false },
+            title = { Text(if (editingTag == null) "新建标签" else "编辑标签") },
+            text = {
+                Column {
+                    OutlinedTextField(
+                        value = tagName,
+                        onValueChange = { if (it.length <= 40) tagName = it },
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "标签名称" },
+                        label = { Text("名称") },
+                        singleLine = true
+                    )
+                    Spacer(Modifier.height(12.dp))
+                    val previewColor = parseTagColorHex(colorHex) ?: 0xFF607D8BL
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("HEX 颜色", style = MaterialTheme.typography.labelLarge)
+                        Spacer(Modifier.weight(1f))
+                        Box(
+                            Modifier.size(24.dp)
+                                .background(tagColor(previewColor), CircleShape)
+                                .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                        )
+                    }
+                    OutlinedTextField(
+                        value = colorHex,
+                        onValueChange = { value ->
+                            colorHex = value.filter {
+                                it == '#' || it.isDigit() || it.lowercaseChar() in 'a'..'f'
+                            }.uppercase(Locale.ROOT).take(7)
+                        },
+                        modifier = Modifier.fillMaxWidth().semantics { contentDescription = "标签 HEX 颜色" },
+                        label = { Text("例如 #607D8B") },
+                        singleLine = true
+                    )
+                    editorError?.let {
+                        Spacer(Modifier.height(8.dp))
+                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        val name = tagName.trim()
+                        val colorArgb = parseTagColorHex(colorHex)
+                        if (name.isBlank()) {
+                            editorError = "请输入标签名称"
+                        } else if (colorArgb == null) {
+                            editorError = "请输入有效的 6 位 HEX 颜色，例如 #607D8B"
+                        } else {
+                            scope.launch {
+                                try {
+                                    val oldTag = editingTag
+                                    if (oldTag == null) viewModel.createTag(name, colorArgb)
+                                    else viewModel.updateTag(oldTag.copy(name = name, colorArgb = colorArgb))
+                                    showTagEditor = false
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (error: Exception) {
+                                    editorError = error.message ?: "保存标签失败，请重试"
+                                }
+                            }
+                        }
+                    },
+                    modifier = Modifier.semantics { contentDescription = "保存标签" }
+                ) { Text("保存") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTagEditor = false }) { Text("取消") }
+            }
+        )
+    }
+
+    pendingDeleteTag?.let { tag ->
+        AlertDialog(
+            onDismissRequest = { pendingDeleteTag = null },
+            title = { Text("删除标签？") },
+            text = {
+                Column {
+                    Text("将删除“${tag.name}”及其笔记关联；相关笔记和内容会保留。")
+                    deleteError?.let {
+                        Spacer(Modifier.height(8.dp))
+                        Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        scope.launch {
+                            try {
+                                if (viewModel.deleteTag(tag)) pendingDeleteTag = null
+                                else deleteError = "标签已不存在"
+                            } catch (cancelled: CancellationException) {
+                                throw cancelled
+                            } catch (_: Exception) {
+                                deleteError = "删除失败，请重试"
+                            }
+                        }
+                    },
+                    modifier = Modifier.semantics { contentDescription = "确认删除标签 ${tag.name}" }
+                ) { Text("删除") }
+            },
+            dismissButton = { TextButton(onClick = { pendingDeleteTag = null }) { Text("取消") } }
         )
     }
 }
@@ -979,6 +1262,17 @@ private fun NoteCard(
                         maxLines = 2
                     )
                 }
+                if (note.tags.isNotEmpty()) {
+                    Spacer(Modifier.height(8.dp))
+                    LazyRow(
+                        modifier = Modifier.fillMaxWidth().semantics {
+                            contentDescription = "关联标签：${note.tags.joinToString("、") { it.name }}"
+                        },
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        items(note.tags, key = { it.id ?: it.name }) { tag -> TagPill(tag) }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 Text(
                     text = DateUtils.getRelativeTimeSpanString(
@@ -1017,6 +1311,18 @@ private fun NoteCard(
             }
         }
     }
+}
+
+@Composable
+private fun TagPill(tag: Tag) {
+    Text(
+        text = tag.name,
+        modifier = Modifier.background(tagColorContainer(tag.colorArgb), MaterialTheme.shapes.small)
+            .padding(horizontal = 9.dp, vertical = 4.dp)
+            .semantics { contentDescription = "标签：${tag.name}" },
+        style = MaterialTheme.typography.labelSmall,
+        color = MaterialTheme.colorScheme.onSurface
+    )
 }
 
 @Composable
@@ -1241,6 +1547,50 @@ private fun EditorScreen(
                     enabled = !state.isLoading,
                     onColorSelected = viewModel::onColorChanged
                 )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "标签",
+                        modifier = Modifier.width(44.dp),
+                        style = MaterialTheme.typography.labelLarge,
+                        color = noteColorSecondaryForeground(state.colorKey)
+                    )
+                    if (state.availableTags.isEmpty()) {
+                        Text(
+                            "请先在首页创建标签",
+                            modifier = Modifier.heightIn(min = 48.dp).padding(vertical = 14.dp),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = noteColorSecondaryForeground(state.colorKey)
+                        )
+                    } else {
+                        LazyRow(
+                            modifier = Modifier.weight(1f),
+                            horizontalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            items(state.availableTags, key = { it.id ?: it.name }) { tag ->
+                                val tagId = tag.id
+                                val isSelected = tagId != null && tagId in state.selectedTagIds
+                                FilterChip(
+                                    selected = isSelected,
+                                    onClick = { tagId?.let(viewModel::onTagToggled) },
+                                    enabled = !state.isLoading,
+                                    label = { Text(tag.name) },
+                                    leadingIcon = {
+                                        Box(
+                                            Modifier.size(10.dp)
+                                                .background(tagColor(tag.colorArgb), CircleShape)
+                                                .border(1.dp, tagColorForeground(tag.colorArgb), CircleShape)
+                                        )
+                                    },
+                                    modifier = Modifier.semantics {
+                                        contentDescription = "${if (isSelected) "移除" else "添加"}标签${tag.name}"
+                                        selected = isSelected
+                                    }
+                                )
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 HorizontalDivider(color = noteColorSecondaryForeground(state.colorKey).copy(alpha = 0.45f))
                 Spacer(Modifier.height(8.dp))

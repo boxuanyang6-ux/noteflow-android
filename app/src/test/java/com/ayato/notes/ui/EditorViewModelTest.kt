@@ -6,6 +6,7 @@ import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.NoteUnavailableException
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
+import com.ayato.notes.data.Tag
 import com.ayato.notes.data.NotesRepository
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -81,6 +82,24 @@ class EditorViewModelTest {
         advanceTimeBy(1)
         runCurrent()
         assertEquals(NoteColor.TERTIARY.key, repository.notes.value.single().colorKey)
+        assertEquals(SaveStatus.SAVED, editor.uiState.value.saveStatus)
+    }
+
+    @Test
+    fun selectingATagIsDebouncedAndSavedWithTheNote() = runTest(dispatcher) {
+        val tag = repository.createTag("工作", 0xFF6750A4L)
+        val editor = newEditor()
+        runCurrent()
+
+        editor.onTagToggled(requireNotNull(tag.id))
+        advanceTimeBy(399)
+        runCurrent()
+        assertEquals(0, repository.writeCount)
+
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(listOf(tag), repository.notes.value.single().tags)
+        assertEquals(setOf(tag.id), editor.uiState.value.selectedTagIds)
         assertEquals(SaveStatus.SAVED, editor.uiState.value.saveStatus)
     }
 
@@ -171,6 +190,7 @@ class EditorViewModelTest {
         assertEquals(0, repository.writeCount)
         assertFalse(EditorSavePolicy.shouldPersist(null, "", "  \n"))
         assertTrue(EditorSavePolicy.shouldPersist(null, "", "", NoteColor.PRIMARY.key))
+        assertTrue(EditorSavePolicy.shouldPersist(null, "", "", hasTags = true))
     }
 
     @Test
@@ -427,6 +447,7 @@ class EditorViewModelTest {
     private class FakeNotesRepository : NotesRepository {
         val notes = MutableStateFlow<List<Note>>(emptyList())
         val deletedNotes = MutableStateFlow<List<Note>>(emptyList())
+        val tags = MutableStateFlow<List<Tag>>(emptyList())
         var writeCount: Int = 0
         var failWrites: Int = 0
         var failPinUpdates: Boolean = false
@@ -434,13 +455,19 @@ class EditorViewModelTest {
         var activePinCalls: Int = 0
         var maxConcurrentPinCalls: Int = 0
         private var nextId = 1L
+        private var nextTagId = 1L
 
         override fun observeAll(): Flow<List<Note>> = notes
 
         override fun observeDeleted(): Flow<List<Note>> = deletedNotes
 
+        override fun observeTags(): Flow<List<Tag>> = tags
+
         override fun search(term: String): Flow<List<Note>> = notes.map { rows ->
-            rows.filter { it.title.contains(term, ignoreCase = true) || it.body.contains(term, ignoreCase = true) }
+            rows.filter {
+                it.title.contains(term, ignoreCase = true) || it.body.contains(term, ignoreCase = true) ||
+                    it.tags.any { tag -> tag.name.contains(term, ignoreCase = true) }
+            }
         }
 
         override suspend fun getById(id: Long): Note? = notes.value.firstOrNull { it.id == id }
@@ -456,11 +483,37 @@ class EditorViewModelTest {
             if (note.id != null && existing == null) throw NoteUnavailableException(note.id)
             val stored = saved.copy(
                 createdAt = existing?.createdAt ?: saved.createdAt,
-                isPinned = existing?.isPinned ?: saved.isPinned
+                isPinned = existing?.isPinned ?: saved.isPinned,
+                tags = saved.tags.mapNotNull { selected -> tags.value.firstOrNull { it.id == selected.id } }
             )
             notes.value = notes.value.filterNot { it.id == stored.id } + stored
             if (existing == null) nextPinRevision(requireNotNull(stored.id))
             return stored
+        }
+
+        override suspend fun createTag(name: String, colorArgb: Long): Tag {
+            require(tags.value.none { it.name.equals(name.trim(), ignoreCase = true) }) { "已有同名标签" }
+            val tag = Tag(id = nextTagId++, name = name.trim(), colorArgb = colorArgb)
+            tags.value = tags.value + tag
+            return tag
+        }
+
+        override suspend fun updateTag(tag: Tag): Tag {
+            val id = requireNotNull(tag.id)
+            require(tags.value.none { it.id != id && it.name.equals(tag.name.trim(), ignoreCase = true) }) { "已有同名标签" }
+            val updated = tag.copy(name = tag.name.trim())
+            tags.value = tags.value.map { if (it.id == id) updated else it }
+            notes.value = notes.value.map { note -> note.copy(tags = note.tags.map { if (it.id == id) updated else it }) }
+            deletedNotes.value = deletedNotes.value.map { note -> note.copy(tags = note.tags.map { if (it.id == id) updated else it }) }
+            return updated
+        }
+
+        override suspend fun deleteTag(id: Long): Boolean {
+            if (tags.value.none { it.id == id }) return false
+            tags.value = tags.value.filterNot { it.id == id }
+            notes.value = notes.value.map { note -> note.copy(tags = note.tags.filterNot { it.id == id }) }
+            deletedNotes.value = deletedNotes.value.map { note -> note.copy(tags = note.tags.filterNot { it.id == id }) }
+            return true
         }
 
         override suspend fun setPinned(id: Long, isPinned: Boolean): Boolean {

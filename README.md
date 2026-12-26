@@ -14,7 +14,8 @@ NoteFlow 是一款离线优先的原生 Android 纯文本笔记应用，使用 K
 - 回收站按保留的原修改时间排序但不展示删除日期；恢复仅清除删除标记，不改变正文、创建/修改时间或置顶状态。
 - 可从列表、搜索结果或编辑页置顶/取消置顶；最新操作替换旧 Snackbar，变更可撤销，旧撤销不会覆盖新状态，同目标 no-op 不报失败，也不改变修改时间。
 - 主列表和搜索结果按“已置顶 / 其他笔记”分组（仅显示非空组）；置顶卡片显示 pin 图标和“已置顶”文字。
-- 支持默认、主色、辅色、强调色和暖色五种预设；可按颜色筛选，编辑页、列表与回收站卡片使用匹配的浅/深主题容器色。当前尚不支持自定义颜色。
+- 笔记支持默认、主色、辅色、强调色和暖色五种预设；可按颜色筛选，编辑页、列表与回收站卡片使用匹配的浅/深主题容器色。
+- 支持标签的创建、改名、删除与自定义 HEX 颜色；每条笔记可关联多个标签，可按标签筛选，并在列表和编辑器中查看关联标签。删除标签只移除标签及关联，不删除笔记。
 - 置顶重排与标记状态变化有轻量动效；系统减少动画时直接到达同一最终状态。列表滚动时 FAB 会收窄/展开；支持动态色、浅/深主题、TalkBack 和系统字体缩放。
 
 ## 构建
@@ -29,14 +30,14 @@ Windows 可运行 `gradlew.bat clean assembleDebug testDebugUnitTest compileDebu
 
 ## 测试与发布说明
 
-颜色批次 clean Debug 构建成功；43 项 JVM 单元测试通过，AndroidTest Kotlin 源码编译成功。Room 颜色持久化与 v3→v4 迁移用例已加入 AndroidTest，但尚未在设备或模拟器执行。当前 ARM64 构建环境中的 adb 是 x86-64 版本，无法启动，因此设备级 instrumentation 测试未执行。
+标签批次 clean Debug 构建成功；46 项 JVM 单元测试通过，AndroidTest Kotlin 源码编译成功。AndroidTest 包含 v4→v5 数据保留迁移测试和自定义标签颜色 CRUD 测试，但尚未在设备或模拟器执行。当前 ARM64 构建环境中的 adb 是 x86-64 版本，无法启动，因此设备级 instrumentation 测试未执行。
 
 README 的 Releases 链接指向 `boxuanyang6-ux/noteflow-android`，该新仓库当前尚无 Release；旧 `boxuanyang6-ux/noteflow` 仓库与既有 Release 保持不变。本地 Debug APK 不是面向生产分发的签名版本，设备级交互、无障碍和系统栏行为仍待真机或模拟器验证。
 
-本次颜色批次 Debug APK（包名 `com.ayato.notes`、versionName `0.1.0`、versionCode `1`）SHA-256：
+本次标签批次 Debug APK（包名 `com.ayato.notes`、versionName `0.1.0`、versionCode `1`）SHA-256：
 
 ```text
-27be5cbc5a7dee14bad629ea377f9b270ee32e3cdd8847d13b2a1cd953b094d2
+a54a8f554eaaa0a7c3bcb0cd6d9775de8341109f607407438370f657d3ac90b4
 ```
 
 ## 技术栈

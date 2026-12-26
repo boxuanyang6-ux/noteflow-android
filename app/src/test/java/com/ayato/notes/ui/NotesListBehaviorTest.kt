@@ -7,6 +7,7 @@ import com.ayato.notes.data.Note
 import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
+import com.ayato.notes.data.Tag
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -75,6 +76,30 @@ class NotesListBehaviorTest {
         assertEquals(listOf(default), filterNotesByColor(notes, NoteColor.DEFAULT.key))
         assertEquals(listOf(secondary), filterNotesByColor(notes, NoteColor.SECONDARY.key))
         assertTrue(filterNotesByColor(notes, 99).isEmpty())
+    }
+
+    @Test
+    fun tagFilterMatchesAnyOfANotesMultipleTags() {
+        val work = Tag(id = 11L, name = "工作", colorArgb = 0xFF6750A4L)
+        val personal = Tag(id = 12L, name = "个人", colorArgb = 0xFF008577L)
+        val workNote = Note(id = 1L, title = "Work", body = "", updatedAt = 30L, createdAt = 10L, tags = listOf(work, personal))
+        val personalNote = Note(id = 2L, title = "Personal", body = "", updatedAt = 20L, createdAt = 10L, tags = listOf(personal))
+        val untagged = Note(id = 3L, title = "Other", body = "", updatedAt = 10L, createdAt = 10L)
+        val notes = listOf(workNote, personalNote, untagged)
+
+        assertEquals(notes, filterNotesByTag(notes, null))
+        assertEquals(listOf(workNote), filterNotesByTag(notes, work.id))
+        assertEquals(listOf(workNote, personalNote), filterNotesByTag(notes, personal.id))
+        assertTrue(filterNotesByTag(notes, Long.MAX_VALUE).isEmpty())
+    }
+
+    @Test
+    fun tagHexColorsParseAndFormatAsOpaqueArgb() {
+        assertEquals(0xFF4F46E5L, parseTagColorHex("#4f46e5"))
+        assertEquals(0xFF4F46E5L, parseTagColorHex("4F46E5"))
+        assertEquals("#4F46E5", formatTagColorHex(0xFF4F46E5L))
+        assertNull(parseTagColorHex("#12G456"))
+        assertNull(parseTagColorHex("#123"))
     }
 
     @Test
