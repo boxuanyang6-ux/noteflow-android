@@ -7,6 +7,7 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.ayato.notes.data.Note
+import com.ayato.notes.data.NoteUnavailableException
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
 import com.ayato.notes.data.NotesRepository
@@ -29,6 +30,8 @@ import kotlinx.coroutines.withContext
 
 class NotesViewModel(private val repository: NotesRepository) : ViewModel() {
     val notes: StateFlow<List<Note>> = repository.observeAll()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val deletedNotes: StateFlow<List<Note>> = repository.observeDeleted()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
 
     private val _searchQuery = MutableStateFlow("")
@@ -69,14 +72,15 @@ class NotesViewModel(private val repository: NotesRepository) : ViewModel() {
 
     suspend fun delete(note: Note): Note {
         val id = checkNotNull(note.id) { "Cannot delete a note without a persisted ID" }
-        repository.deleteById(id)
+        check(repository.softDelete(id)) { "Note is no longer active" }
         return note
     }
 
     fun undoDelete(note: Note, onFailure: () -> Unit) {
         viewModelScope.launchSafely {
             try {
-                repository.upsert(note)
+                val id = checkNotNull(note.id) { "Cannot restore a note without a persisted ID" }
+                if (!repository.restoreDeleted(id)) onFailure()
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
@@ -84,6 +88,18 @@ class NotesViewModel(private val repository: NotesRepository) : ViewModel() {
             }
         }
     }
+
+    suspend fun restoreDeleted(note: Note): Boolean {
+        val id = checkNotNull(note.id) { "Cannot restore a note without a persisted ID" }
+        return repository.restoreDeleted(id)
+    }
+
+    suspend fun permanentlyDelete(note: Note): Boolean {
+        val id = checkNotNull(note.id) { "Cannot permanently delete a note without a persisted ID" }
+        return repository.permanentlyDelete(id)
+    }
+
+    suspend fun emptyRecycleBin(): Int = repository.emptyRecycleBin()
 }
 
 enum class SaveStatus { SAVING, SAVED, FAILED }
@@ -257,6 +273,9 @@ class EditorViewModel(
             true
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (_: NoteUnavailableException) {
+            _uiState.value = _uiState.value.copy(loadFailed = true, saveStatus = SaveStatus.FAILED)
+            false
         } catch (_: Exception) {
             _uiState.value = _uiState.value.copy(saveStatus = SaveStatus.FAILED)
             false
@@ -276,7 +295,8 @@ class EditorViewModel(
                 createdAt = current.createdAt,
                 isPinned = current.isPinned
             )
-            withContext(NonCancellable) { repository.deleteById(id) }
+            val wasDeleted = withContext(NonCancellable) { repository.softDelete(id) }
+            check(wasDeleted) { "Note is no longer active" }
             deleted
         }
     }

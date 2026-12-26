@@ -2,6 +2,7 @@ package com.ayato.notes.ui
 
 import androidx.lifecycle.SavedStateHandle
 import com.ayato.notes.data.Note
+import com.ayato.notes.data.NoteUnavailableException
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
 import com.ayato.notes.data.NotesRepository
@@ -358,6 +359,27 @@ class EditorViewModelTest {
         assertEquals(listOf(original), repository.notes.value)
     }
 
+    @Test
+    fun staleEditorSnapshotCannotResurrectNoteMovedToTrashFromTheList() = runTest(dispatcher) {
+        val original = Note(id = 31L, title = "Before", body = "Original body", updatedAt = 50L, createdAt = 2L)
+        repository.notes.value = listOf(original)
+        val editor = newEditor(initialNoteId = 31L)
+        advanceUntilIdle()
+        editor.onBodyChanged("Stale unsaved editor snapshot")
+
+        val notesViewModel = NotesViewModel(repository)
+        assertEquals(original, notesViewModel.delete(original))
+        assertTrue(repository.notes.value.isEmpty())
+        assertEquals(listOf(original), repository.deletedNotes.value)
+
+        advanceTimeBy(400)
+        runCurrent()
+
+        assertTrue(editor.uiState.value.loadFailed)
+        assertTrue(repository.notes.value.isEmpty())
+        assertEquals(listOf(original), repository.deletedNotes.value)
+    }
+
     private fun newEditor(initialNoteId: Long? = null): EditorViewModel {
         val handle = SavedStateHandle()
         initialNoteId?.let { handle[EditorViewModel.NOTE_ID_STATE_KEY] = it }
@@ -369,6 +391,7 @@ class EditorViewModelTest {
 
     private class FakeNotesRepository : NotesRepository {
         val notes = MutableStateFlow<List<Note>>(emptyList())
+        val deletedNotes = MutableStateFlow<List<Note>>(emptyList())
         var writeCount: Int = 0
         var failWrites: Int = 0
         var failPinUpdates: Boolean = false
@@ -378,6 +401,8 @@ class EditorViewModelTest {
         private var nextId = 1L
 
         override fun observeAll(): Flow<List<Note>> = notes
+
+        override fun observeDeleted(): Flow<List<Note>> = deletedNotes
 
         override fun search(term: String): Flow<List<Note>> = notes.map { rows ->
             rows.filter { it.title.contains(term, ignoreCase = true) || it.body.contains(term, ignoreCase = true) }
@@ -393,7 +418,11 @@ class EditorViewModelTest {
             }
             val saved = note.copy(id = note.id ?: nextId++)
             val existing = notes.value.firstOrNull { it.id == saved.id }
-            val stored = saved.copy(isPinned = existing?.isPinned ?: saved.isPinned)
+            if (note.id != null && existing == null) throw NoteUnavailableException(note.id)
+            val stored = saved.copy(
+                createdAt = existing?.createdAt ?: saved.createdAt,
+                isPinned = existing?.isPinned ?: saved.isPinned
+            )
             notes.value = notes.value.filterNot { it.id == stored.id } + stored
             if (existing == null) nextPinRevision(requireNotNull(stored.id))
             return stored
@@ -449,9 +478,35 @@ class EditorViewModelTest {
             return true
         }
 
-        override suspend fun deleteById(id: Long) {
+        override suspend fun softDelete(id: Long): Boolean {
+            val note = notes.value.firstOrNull { it.id == id } ?: return false
             notes.value = notes.value.filterNot { it.id == id }
+            deletedNotes.value = deletedNotes.value.filterNot { it.id == id } + note
             nextPinRevision(id)
+            return true
+        }
+
+        override suspend fun restoreDeleted(id: Long): Boolean {
+            val note = deletedNotes.value.firstOrNull { it.id == id } ?: return false
+            deletedNotes.value = deletedNotes.value.filterNot { it.id == id }
+            notes.value = notes.value.filterNot { it.id == id } + note
+            nextPinRevision(id)
+            return true
+        }
+
+        override suspend fun permanentlyDelete(id: Long): Boolean {
+            val originalSize = deletedNotes.value.size
+            deletedNotes.value = deletedNotes.value.filterNot { it.id == id }
+            if (deletedNotes.value.size == originalSize) return false
+            nextPinRevision(id)
+            return true
+        }
+
+        override suspend fun emptyRecycleBin(): Int {
+            val deleted = deletedNotes.value
+            deletedNotes.value = emptyList()
+            deleted.mapNotNull(Note::id).forEach(::nextPinRevision)
+            return deleted.size
         }
 
         private val pinRevisions = mutableMapOf<Long, Long>()

@@ -59,6 +59,7 @@ import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -124,7 +125,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-internal enum class AppScreen { NOTES, SEARCH, EDITOR }
+internal enum class AppScreen { NOTES, SEARCH, RECYCLE_BIN, EDITOR }
 
 internal data class NoteSection(val label: String, val notes: List<Note>)
 
@@ -369,6 +370,45 @@ fun NotesRoot(repository: NotesRepository) {
         }
     }
 
+    val onRestoreFromTrash: (Note) -> Unit = { note ->
+        scope.launch {
+            try {
+                val restored = notesViewModel.restoreDeleted(note)
+                snackbarHostState.showSnackbar(if (restored) "笔记已恢复" else "恢复失败，请重试")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                snackbarHostState.showSnackbar("恢复失败，请重试")
+            }
+        }
+    }
+
+    val onPermanentlyDeleteFromTrash: (Note) -> Unit = { note ->
+        scope.launch {
+            try {
+                val deleted = notesViewModel.permanentlyDelete(note)
+                snackbarHostState.showSnackbar(if (deleted) "笔记已永久删除" else "删除失败，请重试")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                snackbarHostState.showSnackbar("删除失败，请重试")
+            }
+        }
+    }
+
+    val onEmptyRecycleBin: () -> Unit = {
+        scope.launch {
+            try {
+                val deletedCount = notesViewModel.emptyRecycleBin()
+                snackbarHostState.showSnackbar(if (deletedCount > 0) "回收站已清空" else "回收站已经是空的")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                snackbarHostState.showSnackbar("清空失败，请重试")
+            }
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         Crossfade(
             targetState = currentScreen,
@@ -380,6 +420,7 @@ fun NotesRoot(repository: NotesRepository) {
                     viewModel = notesViewModel,
                     motionEnabled = motionEnabled,
                     onSearch = { currentScreen = AppScreen.SEARCH },
+                    onOpenTrash = { currentScreen = AppScreen.RECYCLE_BIN },
                     onCreate = {
                         editorOrigin = AppScreen.NOTES
                         selectedNoteId = null
@@ -409,6 +450,14 @@ fun NotesRoot(repository: NotesRepository) {
                         editorSession += 1
                         currentScreen = AppScreen.EDITOR
                     }
+                )
+
+                AppScreen.RECYCLE_BIN -> RecycleBinScreen(
+                    viewModel = notesViewModel,
+                    onBack = { currentScreen = AppScreen.NOTES },
+                    onRestore = onRestoreFromTrash,
+                    onPermanentlyDelete = onPermanentlyDeleteFromTrash,
+                    onEmptyRecycleBin = onEmptyRecycleBin
                 )
 
                 AppScreen.EDITOR -> {
@@ -459,6 +508,7 @@ private fun NotesListScreen(
     viewModel: NotesViewModel,
     motionEnabled: Boolean,
     onSearch: () -> Unit,
+    onOpenTrash: () -> Unit,
     onCreate: () -> Unit,
     onOpenNote: (Long) -> Unit,
     onDeleteNote: (Note) -> Unit,
@@ -489,6 +539,12 @@ private fun NotesListScreen(
             TopAppBar(
                 title = { Text("笔记", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) },
                 actions = {
+                    IconButton(
+                        onClick = onOpenTrash,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).semantics { contentDescription = "打开回收站" }
+                    ) {
+                        Icon(Icons.Default.Delete, contentDescription = null)
+                    }
                     IconButton(
                         onClick = onSearch,
                         modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).semantics { contentDescription = "搜索笔记" }
@@ -542,6 +598,181 @@ private fun NotesListScreen(
                     onDeleteNote = onDeleteNote,
                     onSetPinned = onSetPinned
                 )
+            }
+        }
+    }
+}
+
+@Composable
+private fun RecycleBinScreen(
+    viewModel: NotesViewModel,
+    onBack: () -> Unit,
+    onRestore: (Note) -> Unit,
+    onPermanentlyDelete: (Note) -> Unit,
+    onEmptyRecycleBin: () -> Unit
+) {
+    val deletedNotes by viewModel.deletedNotes.collectAsStateWithLifecycle()
+    var pendingPermanentDelete by remember { mutableStateOf<Note?>(null) }
+    var showEmptyRecycleBinConfirmation by remember { mutableStateOf(false) }
+    BackHandler(onBack = onBack)
+
+    Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
+        topBar = {
+            TopAppBar(
+                navigationIcon = {
+                    IconButton(
+                        onClick = onBack,
+                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                            .semantics { contentDescription = "返回笔记列表" }
+                    ) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null) }
+                },
+                title = { Text("回收站", style = MaterialTheme.typography.titleLarge) },
+                actions = {
+                    if (deletedNotes.isNotEmpty()) {
+                        TextButton(
+                            onClick = { showEmptyRecycleBinConfirmation = true },
+                            modifier = Modifier.semantics { contentDescription = "清空回收站" }
+                        ) { Text("清空") }
+                    }
+                },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
+            )
+        }
+    ) { innerPadding ->
+        if (deletedNotes.isEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(innerPadding).padding(horizontal = 28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text("回收站是空的", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold)
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    "移至回收站的笔记会显示在这里。",
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        } else {
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().padding(innerPadding),
+                contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 12.dp, bottom = 24.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                items(deletedNotes, key = { it.id ?: 0L }) { note ->
+                    DeletedNoteCard(
+                        note = note,
+                        onRestore = { onRestore(note) },
+                        onRequestPermanentDelete = { pendingPermanentDelete = note }
+                    )
+                }
+            }
+        }
+    }
+
+    pendingPermanentDelete?.let { note ->
+        val title = note.title.ifBlank { "无标题笔记" }
+        AlertDialog(
+            onDismissRequest = { pendingPermanentDelete = null },
+            title = { Text("确认永久删除？") },
+            text = { Text("“$title”及其内容将被永久删除，无法恢复。") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        pendingPermanentDelete = null
+                        onPermanentlyDelete(note)
+                    },
+                    modifier = Modifier.semantics { contentDescription = "确认永久删除 $title" }
+                ) { Text("永久删除") }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingPermanentDelete = null }) { Text("取消") }
+            }
+        )
+    }
+
+    if (showEmptyRecycleBinConfirmation) {
+        AlertDialog(
+            onDismissRequest = { showEmptyRecycleBinConfirmation = false },
+            title = { Text("清空回收站？") },
+            text = {
+                Text("将永久删除回收站中的 ${deletedNotes.size} 条笔记，主列表中的笔记不会受影响。此操作无法撤销。")
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        showEmptyRecycleBinConfirmation = false
+                        onEmptyRecycleBin()
+                    },
+                    modifier = Modifier.semantics { contentDescription = "确认清空回收站" }
+                ) { Text("清空") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showEmptyRecycleBinConfirmation = false }) { Text("取消") }
+            }
+        )
+    }
+}
+
+@Composable
+private fun DeletedNoteCard(
+    note: Note,
+    onRestore: () -> Unit,
+    onRequestPermanentDelete: () -> Unit
+) {
+    val title = note.title.ifBlank { "无标题笔记" }
+    Card(
+        modifier = Modifier.fillMaxWidth(),
+        shape = MaterialTheme.shapes.extraLarge,
+        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
+    ) {
+        Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = title,
+                    modifier = Modifier.weight(1f),
+                    style = MaterialTheme.typography.titleLarge,
+                    fontWeight = FontWeight.Medium,
+                    maxLines = 1
+                )
+                if (note.isPinned) {
+                    Spacer(Modifier.width(8.dp))
+                    Text(
+                        "已置顶",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.primary
+                    )
+                }
+            }
+            val preview = note.body.replace('\n', ' ').trim()
+            if (preview.isNotEmpty()) {
+                Spacer(Modifier.height(8.dp))
+                Text(
+                    text = preview,
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2
+                )
+            }
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                FilledTonalButton(
+                    onClick = onRestore,
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .semantics { contentDescription = "恢复 $title" }
+                ) { Text("恢复") }
+                Spacer(Modifier.width(8.dp))
+                TextButton(
+                    onClick = onRequestPermanentDelete,
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .semantics { contentDescription = "$title 的永久删除" }
+                ) { Text("永久删除") }
             }
         }
     }

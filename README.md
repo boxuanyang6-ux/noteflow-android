@@ -10,6 +10,8 @@ NoteFlow 是一款离线优先的原生 Android 纯文本笔记应用，使用 K
 - 使用 Room 在设备本地保存笔记；编辑内容自动保存，并在离开页面时立即写入。
 - 新建笔记首次输入时创建；未修改的空白草稿不会保存。
 - 支持保存状态提示、失败重试、删除撤销，以及搜索结果与编辑页面间的 query、结果和滚动位置保留。
+- 普通删除会将笔记移入回收站，普通列表和搜索不再显示；可以恢复，或经应用内确认后永久删除；回收站不会自动清空。
+- 回收站按保留的原修改时间排序但不展示删除日期；恢复仅清除删除标记，不改变正文、创建/修改时间或置顶状态。
 - 可从列表、搜索结果或编辑页置顶/取消置顶；最新操作替换旧 Snackbar，变更可撤销，旧撤销不会覆盖新状态，同目标 no-op 不报失败，也不改变修改时间。
 - 主列表和搜索结果按“已置顶 / 其他笔记”分组（仅显示非空组）；置顶卡片显示 pin 图标和“已置顶”文字。
 - 置顶重排与标记状态变化有轻量动效；系统减少动画时直接到达同一最终状态。列表滚动时 FAB 会收窄/展开；支持动态色、浅/深主题、TalkBack 和系统字体缩放。
@@ -26,14 +28,14 @@ Windows 可运行 `gradlew.bat clean assembleDebug testDebugUnitTest compileDebu
 
 ## 测试与发布说明
 
-当前本地源码 clean Debug build 成功，39 项 JVM 单元测试全部通过。Android instrumentation 测试源码（含 v1→v2 Room 迁移、置顶排序、撤销保护、旧编辑快照和同目标 no-op 测试）已编译；当前环境没有可运行的 Android 设备/模拟器，因此 instrumentation 测试未执行。
+当前本地源码 clean Debug build 成功，40 项 JVM 单元测试全部通过。Android instrumentation 测试源码（含 v1→v2 与 v2→v3 Room 迁移、置顶排序、回收站恢复/永久删除、旧编辑器快照防复活和同目标 no-op 测试）已编译；当前 ARM64 构建环境中的 adb 是 x86-64 版本，无法启动，因此设备级 instrumentation 测试未执行。
 
-README 的 Releases 链接指向 `boxuanyang6-ux/noteflow-android`，该新仓库当前尚无 Release；旧 `boxuanyang6-ux/noteflow` 仓库与既有 Release 保持不变。本地源码和新构建 APK 尚未上传或发布。本地 Debug APK 不是面向生产分发的签名版本，设备级交互、无障碍和系统栏行为仍待真机或模拟器验证。
+README 的 Releases 链接指向 `boxuanyang6-ux/noteflow-android`，该新仓库当前尚无 Release；旧 `boxuanyang6-ux/noteflow` 仓库与既有 Release 保持不变。本地 Debug APK 不是面向生产分发的签名版本，设备级交互、无障碍和系统栏行为仍待真机或模拟器验证。
 
 当前本地构建 APK SHA-256：
 
 ```text
-2dae1fd99c8cf91add82691e89857f9a952e9858fedfe03209c538387dff8939
+2f646100d146c54f7089340c62a274892ef4016eb2ded502c91c317908d46b9a
 ```
 
 ## 技术栈

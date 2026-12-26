@@ -70,6 +70,20 @@ class NotesRepositoryTest {
     }
 
     @Test
+    fun searchUsesSingleCharacterEscapeAndTreatsLikeMetacharactersLiterally() = runBlocking {
+        val literal = repository.upsert(
+            Note(title = "100%_match\\", body = "", updatedAt = 20, createdAt = 10)
+        )
+        repository.upsert(Note(title = "100AXmatchY", body = "", updatedAt = 30, createdAt = 11))
+        val deleted = repository.upsert(
+            Note(title = "deleted %_\\", body = "", updatedAt = 40, createdAt = 12)
+        )
+        assertTrue(repository.softDelete(requireNotNull(deleted.id)))
+
+        assertEquals(listOf(literal.id), repository.search("%_\\").first().map(Note::id))
+    }
+
+    @Test
     fun pinUndoRestoresOnlyPinStateAndCannotOverrideLaterOperation() = runBlocking {
         val original = repository.upsert(
             Note(title = "Undo", body = "Keep timestamp", updatedAt = 100, createdAt = 10)
@@ -122,6 +136,91 @@ class NotesRepositoryTest {
         assertEquals(PinChangeResult.AlreadyInRequestedState(isPinned = true), repository.changePinned(id, true))
         assertFalse(repository.undoPinned(firstChange))
         assertTrue(requireNotNull(repository.getById(id)).isPinned)
+    }
+
+    @Test
+    fun softDeletedNotesLeaveMainListAndSearchAndUseUpdatedAtThenIdOrderingInTrash() = runBlocking {
+        val oldest = repository.upsert(Note(title = "match oldest", body = "needle", updatedAt = 100, createdAt = 10))
+        val newerFirst = repository.upsert(Note(title = "match newer first", body = "needle", updatedAt = 300, createdAt = 20))
+        val newerSecond = repository.upsert(Note(title = "match newer second", body = "needle", updatedAt = 300, createdAt = 30))
+
+        assertTrue(repository.softDelete(requireNotNull(oldest.id)))
+        assertTrue(repository.softDelete(requireNotNull(newerFirst.id)))
+        assertTrue(repository.softDelete(requireNotNull(newerSecond.id)))
+
+        assertTrue(repository.observeAll().first().isEmpty())
+        assertTrue(repository.search("needle").first().isEmpty())
+        assertEquals(
+            listOf(newerSecond.id, newerFirst.id, oldest.id),
+            repository.observeDeleted().first().map(Note::id)
+        )
+        assertEquals(null, repository.getById(requireNotNull(newerFirst.id)))
+        assertFalse(repository.setPinned(requireNotNull(newerFirst.id), false))
+    }
+
+    @Test
+    fun restoringNotePreservesOriginalContentTimestampsAndPinnedState() = runBlocking {
+        val original = repository.upsert(
+            Note(title = "Pinned note", body = "Keep all fields", updatedAt = 900, createdAt = 100, isPinned = true)
+        )
+        val id = requireNotNull(original.id)
+
+        assertTrue(repository.softDelete(id))
+        val deleted = repository.observeDeleted().first().single()
+        assertEquals(original.title, deleted.title)
+        assertEquals(original.body, deleted.body)
+        assertEquals(original.updatedAt, deleted.updatedAt)
+        assertEquals(original.createdAt, deleted.createdAt)
+        assertEquals(original.isPinned, deleted.isPinned)
+
+        assertTrue(repository.restoreDeleted(id))
+        assertEquals(original, repository.getById(id))
+        assertTrue(repository.observeDeleted().first().isEmpty())
+    }
+
+    @Test
+    fun staleEditorSnapshotCannotResurrectSoftDeletedNote() = runBlocking {
+        val original = repository.upsert(
+            Note(title = "Before", body = "Original body", updatedAt = 900, createdAt = 100, isPinned = true)
+        )
+        val id = requireNotNull(original.id)
+        assertTrue(repository.softDelete(id))
+
+        val failure = runCatching {
+            repository.upsert(original.copy(title = "Stale edit", body = "Must not return to main list", updatedAt = 1_000))
+        }.exceptionOrNull()
+
+        assertTrue(failure is NoteUnavailableException)
+        assertTrue(repository.observeAll().first().isEmpty())
+        assertEquals(original, repository.observeDeleted().first().single())
+    }
+
+    @Test
+    fun permanentDeleteOnlyRemovesNotesAlreadyInTrash() = runBlocking {
+        val original = repository.upsert(Note(title = "Permanent", body = "Remove", updatedAt = 40, createdAt = 20))
+        val id = requireNotNull(original.id)
+
+        assertFalse(repository.permanentlyDelete(id))
+        assertTrue(repository.getById(id) != null)
+        assertTrue(repository.softDelete(id))
+        assertTrue(repository.permanentlyDelete(id))
+        assertTrue(repository.observeDeleted().first().isEmpty())
+        assertEquals(null, repository.getById(id))
+    }
+
+    @Test
+    fun emptyRecycleBinRemovesOnlySoftDeletedNotes() = runBlocking {
+        val active = repository.upsert(Note(title = "Keep active", body = "", updatedAt = 20, createdAt = 10))
+        val deleted = repository.upsert(Note(title = "Remove deleted", body = "", updatedAt = 30, createdAt = 11))
+        val activeId = requireNotNull(active.id)
+        val deletedId = requireNotNull(deleted.id)
+        assertTrue(repository.softDelete(deletedId))
+
+        assertEquals(1, repository.emptyRecycleBin())
+        assertTrue(repository.observeDeleted().first().isEmpty())
+        assertEquals(active, repository.getById(activeId))
+        assertEquals(null, repository.getById(deletedId))
+        assertEquals(0, repository.emptyRecycleBin())
     }
 
     private fun requireChanged(result: PinChangeResult): PinChange =
