@@ -1,37 +1,39 @@
-# Ayato Notes
+# NoteFlow
 
-Ayato Notes 是一款离线优先的原生 Android 纯文本笔记应用，使用 Kotlin、Jetpack Compose Material 3 Expressive 与 Room。
+NoteFlow 是一款离线优先的原生 Android 纯文本笔记应用，使用 Kotlin、Jetpack Compose Material 3 Expressive 与 Room。
 
-[下载最新 Debug APK](https://github.com/boxuanyang6-ux/ayato-notes/releases/download/v0.1.0/ayato-notes-debug.apk)
+[NoteFlow 新仓库 Releases（当前尚无 Release）](https://github.com/boxuanyang6-ux/noteflow-android/releases)
 
 ## 功能
 
 - 按最近修改时间排序的笔记列表，支持创建、编辑与标题/正文搜索。
 - 使用 Room 在设备本地保存笔记；编辑内容自动保存，并在离开页面时立即写入。
 - 新建笔记首次输入时创建；未修改的空白草稿不会保存。
-- 支持保存状态提示、失败重试、删除撤销，以及搜索结果与编辑页面间的返回状态保留。
-- 列表滚动时 FAB 会收窄/展开；支持 Android 动态色、浅色/深色主题、TalkBack 标签、系统字体缩放和减少动画设置。
+- 支持保存状态提示、失败重试、删除撤销，以及搜索结果与编辑页面间的 query、结果和滚动位置保留。
+- 可从列表、搜索结果或编辑页置顶/取消置顶；最新操作替换旧 Snackbar，变更可撤销，旧撤销不会覆盖新状态，同目标 no-op 不报失败，也不改变修改时间。
+- 主列表和搜索结果按“已置顶 / 其他笔记”分组（仅显示非空组）；置顶卡片显示 pin 图标和“已置顶”文字。
+- 置顶重排与标记状态变化有轻量动效；系统减少动画时直接到达同一最终状态。列表滚动时 FAB 会收窄/展开；支持动态色、浅/深主题、TalkBack 和系统字体缩放。
 
 ## 构建
 
 需要 JDK 17 和 Android SDK Platform 37.1。设置 `ANDROID_HOME` 或 `ANDROID_SDK_ROOT` 指向已安装的 Android SDK，然后在项目根目录运行：
 
 ```bash
-./gradlew clean assembleDebug testDebugUnitTest
+./gradlew clean assembleDebug testDebugUnitTest compileDebugAndroidTestKotlin
 ```
 
-Windows 可运行 `gradlew.bat clean assembleDebug testDebugUnitTest`。Debug APK 生成于 `app/build/outputs/apk/debug/app-debug.apk`。
+Windows 可运行 `gradlew.bat clean assembleDebug testDebugUnitTest compileDebugAndroidTestKotlin`。Debug APK 生成于 `app/build/outputs/apk/debug/app-debug.apk`。
 
 ## 测试与发布说明
 
-当前版本的构建记录显示 clean build 成功，20 项 JVM 单元测试全部通过。测试覆盖 SQL 字面搜索、编辑器保存与恢复、返回来源状态、删除撤销和列表行为。
+当前本地源码 clean Debug build 成功，39 项 JVM 单元测试全部通过。Android instrumentation 测试源码（含 v1→v2 Room 迁移、置顶排序、撤销保护、旧编辑快照和同目标 no-op 测试）已编译；当前环境没有可运行的 Android 设备/模拟器，因此 instrumentation 测试未执行。
 
-本 APK 是 Debug 构建，不是面向生产分发的签名版本。当前尚未完成真机或模拟器安装及设备级交互、无障碍和系统栏行为验证。
+README 的 Releases 链接指向 `boxuanyang6-ux/noteflow-android`，该新仓库当前尚无 Release；旧 `boxuanyang6-ux/noteflow` 仓库与既有 Release 保持不变。本地源码和新构建 APK 尚未上传或发布。本地 Debug APK 不是面向生产分发的签名版本，设备级交互、无障碍和系统栏行为仍待真机或模拟器验证。
 
-APK SHA-256：
+当前本地构建 APK SHA-256：
 
 ```text
-fa6d397c039d19da282db7839d8887b2d8c5f4f215ab17dcd876e3784a4616ee
+2dae1fd99c8cf91add82691e89857f9a952e9858fedfe03209c538387dff8939
 ```
 
 ## 技术栈

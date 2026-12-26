@@ -45,7 +45,7 @@ private val PaperDark = darkColorScheme(
 )
 
 @Composable
-fun AyatoNotesTheme(content: @Composable () -> Unit) {
+fun NoteFlowTheme(content: @Composable () -> Unit) {
     val darkTheme = isSystemInDarkTheme()
     val context = LocalContext.current
     val colors = when {

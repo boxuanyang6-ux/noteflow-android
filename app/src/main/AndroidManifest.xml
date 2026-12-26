@@ -4,9 +4,9 @@
         android:name=".data.NotesApplication"
         android:allowBackup="false"
         android:icon="@android:drawable/ic_menu_edit"
-        android:label="Ayato Notes"
+        android:label="NoteFlow"
         android:supportsRtl="true"
-        android:theme="@style/Theme.AyatoNotes">
+        android:theme="@style/Theme.NoteFlow">
         <activity
             android:name=".ui.NotesActivity"
             android:exported="true"

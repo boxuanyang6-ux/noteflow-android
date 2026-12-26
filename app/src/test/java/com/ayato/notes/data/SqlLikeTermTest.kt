@@ -6,7 +6,7 @@ import org.junit.Test
 class SqlLikeTermTest {
     @Test
     fun ordinaryTextRemainsUnchanged() {
-        assertEquals("Ayato Notes", escapeSqlLikeTerm("Ayato Notes"))
+        assertEquals("NoteFlow", escapeSqlLikeTerm("NoteFlow"))
     }
 
     @Test

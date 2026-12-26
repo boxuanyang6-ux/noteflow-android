@@ -2,12 +2,16 @@ package com.ayato.notes.ui
 
 import androidx.lifecycle.SavedStateHandle
 import com.ayato.notes.data.Note
+import com.ayato.notes.data.PinChange
+import com.ayato.notes.data.PinChangeResult
 import com.ayato.notes.data.NotesRepository
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.advanceTimeBy
 import kotlinx.coroutines.test.advanceUntilIdle
@@ -79,6 +83,25 @@ class EditorViewModelTest {
     }
 
     @Test
+    fun searchQueryAndResultsRemainAvailableWhileOpeningAnEditor() = runTest(dispatcher) {
+        val matching = Note(id = 18L, title = "Match", body = "needle", updatedAt = 20L, createdAt = 10L)
+        val other = Note(id = 19L, title = "Other", body = "different", updatedAt = 10L, createdAt = 5L)
+        repository.notes.value = listOf(matching, other)
+        val notesViewModel = NotesViewModel(repository)
+
+        notesViewModel.onSearchQueryChanged("needle")
+        runCurrent()
+        val resultsBeforeEditor = notesViewModel.searchResults.value
+        val editor = newEditor(initialNoteId = 18L)
+        advanceUntilIdle()
+
+        assertEquals("needle", notesViewModel.searchQuery.value)
+        assertEquals(listOf(matching), resultsBeforeEditor)
+        assertEquals(resultsBeforeEditor, notesViewModel.searchResults.value)
+        assertEquals("Match", editor.uiState.value.title)
+    }
+
+    @Test
     fun flushPersistsPendingEditImmediately() = runTest(dispatcher) {
         val viewModel = newEditor()
         viewModel.onTitleChanged("On the way out")
@@ -116,7 +139,7 @@ class EditorViewModelTest {
 
     @Test
     fun deletingAndUndoingRestoresTheEditedNote() = runTest(dispatcher) {
-        val original = Note(id = 7L, title = "Draft", body = "Before", updatedAt = 10L, createdAt = 1L)
+        val original = Note(id = 7L, title = "Draft", body = "Before", updatedAt = 10L, createdAt = 1L, isPinned = true)
         repository.notes.value = listOf(original)
         val editor = newEditor(initialNoteId = 7L)
         advanceUntilIdle()
@@ -131,6 +154,177 @@ class EditorViewModelTest {
         advanceUntilIdle()
         assertEquals("After", repository.notes.value.single().body)
         assertEquals(deleted.updatedAt, repository.notes.value.single().updatedAt)
+        assertTrue(repository.notes.value.single().isPinned)
+    }
+
+    @Test
+    fun pinningDoesNotChangeUpdatedAtAndEditSavePreservesPinnedState() = runTest(dispatcher) {
+        val original = Note(id = 11L, title = "Pinned", body = "Keep", updatedAt = 90L, createdAt = 12L)
+        repository.notes.value = listOf(original)
+        val editor = newEditor(initialNoteId = 11L)
+        advanceUntilIdle()
+
+        assertTrue(editor.setPinned(true))
+        assertTrue(editor.uiState.value.isPinned)
+        assertEquals(original.updatedAt, editor.uiState.value.updatedAt)
+        assertEquals(original.updatedAt, repository.notes.value.single().updatedAt)
+
+        editor.onBodyChanged("Edited while pinned")
+        assertTrue(editor.flush())
+        val saved = repository.notes.value.single()
+        assertTrue(saved.isPinned)
+        assertEquals("Edited while pinned", saved.body)
+    }
+
+    @Test
+    fun pinningKeepsEditorChangesMadeWhileDatabaseUpdateIsSuspended() = runTest(dispatcher) {
+        val original = Note(id = 12L, title = "Pinned", body = "Before", updatedAt = 90L, createdAt = 12L)
+        repository.notes.value = listOf(original)
+        val editor = newEditor(initialNoteId = 12L)
+        advanceUntilIdle()
+        val pinGate = CompletableDeferred<Unit>()
+        repository.pinUpdateGate = pinGate
+
+        val pinJob = launch { assertTrue(editor.setPinned(true)) }
+        runCurrent()
+        editor.onBodyChanged("Changed during pin update")
+        pinGate.complete(Unit)
+        pinJob.join()
+
+        assertEquals("Changed during pin update", editor.uiState.value.body)
+        assertTrue(editor.uiState.value.isPinned)
+        assertTrue(editor.flush())
+        assertEquals("Changed during pin update", repository.notes.value.single().body)
+        assertTrue(repository.notes.value.single().isPinned)
+    }
+
+    @Test
+    fun listViewModelCanPinAndUnpinWithoutChangingUpdatedAt() = runTest(dispatcher) {
+        val original = Note(id = 13L, title = "List note", body = "Content", updatedAt = 120L, createdAt = 10L)
+        repository.notes.value = listOf(original)
+        val viewModel = NotesViewModel(repository)
+
+        assertTrue(viewModel.setPinned(original, true))
+        val pinned = repository.notes.value.single()
+        assertTrue(pinned.isPinned)
+        assertEquals(original.updatedAt, pinned.updatedAt)
+
+        assertTrue(viewModel.setPinned(pinned, false))
+        val unpinned = repository.notes.value.single()
+        assertFalse(unpinned.isPinned)
+        assertEquals(original.updatedAt, unpinned.updatedAt)
+    }
+
+    @Test
+    fun sameTargetPinIsReportedAsNoOpAndInvalidatesOlderUndo() = runTest(dispatcher) {
+        val original = Note(id = 21L, title = "No-op pin", body = "Content", updatedAt = 120L, createdAt = 10L)
+        repository.notes.value = listOf(original)
+        val viewModel = NotesViewModel(repository)
+
+        val change = requireChanged(viewModel.changePinned(original, true))
+        val result = viewModel.changePinned(repository.notes.value.single(), true)
+
+        assertEquals(PinChangeResult.AlreadyInRequestedState(isPinned = true), result)
+        assertFalse(viewModel.undoPinned(change))
+        assertTrue(repository.notes.value.single().isPinned)
+    }
+
+    @Test
+    fun pinDatabaseFailureIsDistinctFromAlreadyInRequestedState() = runTest(dispatcher) {
+        val original = Note(id = 22L, title = "Failed pin", body = "Content", updatedAt = 120L, createdAt = 10L)
+        repository.notes.value = listOf(original)
+        repository.failPinUpdates = true
+        val viewModel = NotesViewModel(repository)
+
+        assertEquals(PinChangeResult.Failed, viewModel.changePinned(original, true))
+        assertFalse(repository.notes.value.single().isPinned)
+    }
+
+    @Test
+    fun listPinUndoRestoresOnlyPinnedStateAndPreservesUpdatedAt() = runTest(dispatcher) {
+        val original = Note(id = 15L, title = "Undo note", body = "Content", updatedAt = 120L, createdAt = 10L)
+        repository.notes.value = listOf(original)
+        val viewModel = NotesViewModel(repository)
+
+        val change = requireChanged(viewModel.changePinned(original, true))
+        assertTrue(viewModel.undoPinned(change))
+
+        val restored = repository.notes.value.single()
+        assertFalse(restored.isPinned)
+        assertEquals(original.updatedAt, restored.updatedAt)
+    }
+
+    @Test
+    fun olderPinUndoCannotOverrideLaterPinOperation() = runTest(dispatcher) {
+        val original = Note(id = 16L, title = "Undo note", body = "Content", updatedAt = 120L, createdAt = 10L)
+        repository.notes.value = listOf(original)
+        val viewModel = NotesViewModel(repository)
+
+        val older = requireChanged(viewModel.changePinned(original, true))
+        val later = requireChanged(viewModel.changePinned(original.copy(isPinned = true), false))
+        assertFalse(viewModel.undoPinned(older))
+        assertFalse(repository.notes.value.single().isPinned)
+        assertTrue(viewModel.undoPinned(later))
+        assertTrue(repository.notes.value.single().isPinned)
+        assertEquals(original.updatedAt, repository.notes.value.single().updatedAt)
+    }
+
+    @Test
+    fun staleEditorSavePreservesLaterListPinAndItsUndoToken() = runTest(dispatcher) {
+        val original = Note(id = 20L, title = "Shared note", body = "Before", updatedAt = 120L, createdAt = 10L)
+        repository.notes.value = listOf(original)
+        val editor = newEditor(initialNoteId = 20L)
+        advanceUntilIdle()
+        val notesViewModel = NotesViewModel(repository)
+        val change = requireChanged(notesViewModel.changePinned(original, true))
+
+        editor.onBodyChanged("Edited after pinning")
+        assertTrue(editor.flush())
+        val saved = repository.notes.value.single()
+        assertTrue(saved.isPinned)
+        assertEquals("Edited after pinning", saved.body)
+
+        assertTrue(notesViewModel.undoPinned(change))
+        val restored = repository.notes.value.single()
+        assertFalse(restored.isPinned)
+        assertEquals(saved.updatedAt, restored.updatedAt)
+    }
+
+    @Test
+    fun editorPinUndoRestoresOnlyPinnedStateAndPreservesUpdatedAt() = runTest(dispatcher) {
+        val original = Note(id = 17L, title = "Editor note", body = "Content", updatedAt = 120L, createdAt = 10L)
+        repository.notes.value = listOf(original)
+        val editor = newEditor(initialNoteId = 17L)
+        advanceUntilIdle()
+
+        val change = requireChanged(editor.changePinned(true))
+        assertTrue(editor.undoPinned(change))
+
+        assertFalse(editor.uiState.value.isPinned)
+        assertFalse(repository.notes.value.single().isPinned)
+        assertEquals(original.updatedAt, repository.notes.value.single().updatedAt)
+    }
+
+    @Test
+    fun listViewModelSerializesOppositePinRequests() = runTest(dispatcher) {
+        val original = Note(id = 14L, title = "List note", body = "Content", updatedAt = 120L, createdAt = 10L)
+        repository.notes.value = listOf(original)
+        repository.pinUpdateGate = CompletableDeferred()
+        val viewModel = NotesViewModel(repository)
+
+        val pinJob = launch { assertTrue(viewModel.changePinned(original, true) is PinChangeResult.Changed) }
+        runCurrent()
+        val unpinJob = launch { assertTrue(viewModel.changePinned(original.copy(isPinned = true), false) is PinChangeResult.Changed) }
+        runCurrent()
+
+        assertEquals(1, repository.activePinCalls)
+        assertEquals(1, repository.maxConcurrentPinCalls)
+        repository.pinUpdateGate?.complete(Unit)
+        pinJob.join()
+        unpinJob.join()
+
+        assertFalse(repository.notes.value.single().isPinned)
+        assertEquals(1, repository.maxConcurrentPinCalls)
     }
 
     @Test
@@ -170,10 +364,17 @@ class EditorViewModelTest {
         return EditorViewModel(repository, handle)
     }
 
+    private fun requireChanged(result: PinChangeResult): PinChange =
+        (result as? PinChangeResult.Changed)?.change ?: error("Expected a persisted pin change, got $result")
+
     private class FakeNotesRepository : NotesRepository {
         val notes = MutableStateFlow<List<Note>>(emptyList())
         var writeCount: Int = 0
         var failWrites: Int = 0
+        var failPinUpdates: Boolean = false
+        var pinUpdateGate: CompletableDeferred<Unit>? = null
+        var activePinCalls: Int = 0
+        var maxConcurrentPinCalls: Int = 0
         private var nextId = 1L
 
         override fun observeAll(): Flow<List<Note>> = notes
@@ -191,12 +392,71 @@ class EditorViewModelTest {
                 error("Simulated local database failure")
             }
             val saved = note.copy(id = note.id ?: nextId++)
-            notes.value = notes.value.filterNot { it.id == saved.id } + saved
-            return saved
+            val existing = notes.value.firstOrNull { it.id == saved.id }
+            val stored = saved.copy(isPinned = existing?.isPinned ?: saved.isPinned)
+            notes.value = notes.value.filterNot { it.id == stored.id } + stored
+            if (existing == null) nextPinRevision(requireNotNull(stored.id))
+            return stored
+        }
+
+        override suspend fun setPinned(id: Long, isPinned: Boolean): Boolean {
+            activePinCalls += 1
+            maxConcurrentPinCalls = maxOf(maxConcurrentPinCalls, activePinCalls)
+            return try {
+                pinUpdateGate?.await()
+                val existing = notes.value.firstOrNull { it.id == id } ?: return false
+                notes.value = notes.value.map { note ->
+                    if (note.id == id) note.copy(isPinned = isPinned) else note
+                }
+                nextPinRevision(id)
+                existing.isPinned != isPinned
+            } finally {
+                activePinCalls -= 1
+            }
+        }
+
+        override suspend fun changePinned(id: Long, isPinned: Boolean): PinChangeResult {
+            activePinCalls += 1
+            maxConcurrentPinCalls = maxOf(maxConcurrentPinCalls, activePinCalls)
+            return try {
+                pinUpdateGate?.await()
+                if (failPinUpdates) {
+                    failPinUpdates = false
+                    return PinChangeResult.Failed
+                }
+                val existing = notes.value.firstOrNull { it.id == id } ?: return PinChangeResult.Failed
+                if (existing.isPinned == isPinned) {
+                    nextPinRevision(id)
+                    return PinChangeResult.AlreadyInRequestedState(isPinned)
+                }
+                notes.value = notes.value.map { note ->
+                    if (note.id == id) note.copy(isPinned = isPinned) else note
+                }
+                PinChangeResult.Changed(PinChange(id, existing.isPinned, isPinned, nextPinRevision(id)))
+            } finally {
+                activePinCalls -= 1
+            }
+        }
+
+        override suspend fun undoPinned(change: PinChange): Boolean {
+            if (pinRevisions[change.noteId] != change.revision) return false
+            val existing = notes.value.firstOrNull { it.id == change.noteId } ?: return false
+            if (existing.isPinned != change.isPinned) return false
+            notes.value = notes.value.map { note ->
+                if (note.id == change.noteId) note.copy(isPinned = change.previousIsPinned) else note
+            }
+            nextPinRevision(change.noteId)
+            return true
         }
 
         override suspend fun deleteById(id: Long) {
             notes.value = notes.value.filterNot { it.id == id }
+            nextPinRevision(id)
         }
+
+        private val pinRevisions = mutableMapOf<Long, Long>()
+
+        private fun nextPinRevision(id: Long): Long =
+            ((pinRevisions[id] ?: 0L) + 1L).also { pinRevisions[id] = it }
     }
 }

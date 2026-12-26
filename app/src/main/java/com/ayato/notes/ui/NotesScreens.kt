@@ -1,8 +1,12 @@
 package com.ayato.notes.ui
 
+import android.animation.ValueAnimator
+import android.content.Context
+import android.os.Build
 import android.provider.Settings
 import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
+import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.EnterTransition
@@ -12,6 +16,8 @@ import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -34,6 +40,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -46,6 +54,7 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
+import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material3.Card
@@ -70,6 +79,7 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -79,6 +89,8 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.setValue
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.spring
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
@@ -94,14 +106,34 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.LifecycleEventObserver
+import androidx.lifecycle.LifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ayato.notes.data.Note
+import com.ayato.notes.data.PinChange
+import com.ayato.notes.data.PinChangeResult
 import com.ayato.notes.data.NotesRepository
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 internal enum class AppScreen { NOTES, SEARCH, EDITOR }
+
+internal data class NoteSection(val label: String, val notes: List<Note>)
+
+internal fun noteSections(notes: List<Note>): List<NoteSection> = buildList {
+    val pinned = notes.filter(Note::isPinned)
+    val others = notes.filterNot(Note::isPinned)
+    if (pinned.isNotEmpty()) add(NoteSection("已置顶", pinned))
+    if (others.isNotEmpty()) add(NoteSection("其他笔记", others))
+}
 
 internal fun editorBackTarget(origin: AppScreen): AppScreen =
     if (origin == AppScreen.SEARCH) AppScreen.SEARCH else AppScreen.NOTES
@@ -111,6 +143,126 @@ internal fun editorBackLabel(origin: AppScreen): String =
 
 internal fun noteOverflowLabel(title: String): String =
     "${title.ifBlank { "无标题笔记" }} 的笔记操作"
+
+internal fun readAnimatorMotionEnabled(context: Context): Boolean =
+    runCatching {
+        Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
+    }.getOrDefault(true)
+
+internal fun usesAnimatorDurationScaleChangeListener(apiLevel: Int): Boolean = apiLevel >= 33
+
+internal fun animatorMotionEnabledForScale(scale: Float): Boolean = scale > 0f
+
+internal class AnimatorDurationScaleObserver(
+    private val readMotionEnabled: () -> Boolean,
+    private val onMotionEnabledChanged: (Boolean) -> Unit
+) : LifecycleEventObserver {
+    override fun onStateChanged(source: LifecycleOwner, event: Lifecycle.Event) {
+        if (event == Lifecycle.Event.ON_RESUME) {
+            onMotionEnabledChanged(readMotionEnabled())
+        }
+    }
+}
+
+private data class AnimatorDurationScaleSubscription(
+    val registered: Boolean,
+    val unregister: () -> Unit
+)
+
+@RequiresApi(Build.VERSION_CODES.TIRAMISU)
+private fun registerAnimatorDurationScaleChangeListener(
+    onScaleChanged: (Float) -> Unit
+): AnimatorDurationScaleSubscription {
+    val listener = ValueAnimator.DurationScaleChangeListener(onScaleChanged)
+    val registered = ValueAnimator.registerDurationScaleChangeListener(listener)
+    return AnimatorDurationScaleSubscription(registered) {
+        if (registered) ValueAnimator.unregisterDurationScaleChangeListener(listener)
+    }
+}
+
+internal class PinSnackbarController(
+    private val scope: kotlinx.coroutines.CoroutineScope,
+    private val snackbarHostState: SnackbarHostState
+) {
+    private var latestOperationId = 0L
+    private var snackbarJob: Job? = null
+    private val operationBarrier = Mutex()
+
+    suspend fun beginOperation(): Long = operationBarrier.withLock {
+        val operationId = ++latestOperationId
+        val previousJob = snackbarJob
+        previousJob?.cancelAndJoin()
+        if (snackbarJob === previousJob) snackbarJob = null
+        operationId
+    }
+
+    fun isLatest(operationId: Long): Boolean = operationId == latestOperationId
+
+    fun completeOperation(
+        operationId: Long,
+        result: PinChangeResult,
+        undo: suspend (PinChange) -> Boolean
+    ) {
+        if (!isLatest(operationId)) return
+        when (result) {
+            is PinChangeResult.Changed -> showSnackbar(
+                operationId = operationId,
+                message = if (result.change.isPinned) "笔记已置顶" else "已取消置顶",
+                change = result.change,
+                undo = undo
+            )
+            is PinChangeResult.AlreadyInRequestedState -> showSnackbar(
+                operationId = operationId,
+                message = if (result.isPinned) "笔记已置顶" else "已取消置顶"
+            )
+            PinChangeResult.Failed -> failOperation(operationId)
+        }
+    }
+
+    fun failOperation(operationId: Long) {
+        showSnackbar(operationId, "置顶操作失败，请重试")
+    }
+
+    private fun showSnackbar(
+        operationId: Long,
+        message: String,
+        change: PinChange? = null,
+        undo: (suspend (PinChange) -> Boolean)? = null
+    ) {
+        if (!isLatest(operationId)) return
+        val previousJob = snackbarJob
+        val nextJob = scope.launch(start = CoroutineStart.LAZY) {
+            previousJob?.cancelAndJoin()
+            if (!isLatest(operationId)) return@launch
+
+            val result = snackbarHostState.showSnackbar(
+                message = message,
+                actionLabel = if (change != null) "撤销" else null,
+                withDismissAction = true
+            )
+            if (change != null && result == androidx.compose.material3.SnackbarResult.ActionPerformed && isLatest(operationId)) {
+                val restored = try {
+                    checkNotNull(undo)(change)
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    false
+                }
+                if (!restored && isLatest(operationId)) {
+                    snackbarHostState.showSnackbar(
+                        message = "置顶状态已变化，未撤销",
+                        withDismissAction = true
+                    )
+                }
+            }
+        }
+        snackbarJob = nextJob
+        nextJob.start()
+    }
+}
+
+internal fun pinActionLabel(isPinned: Boolean): String =
+    if (isPinned) "取消置顶" else "置顶"
 
 internal fun fabExpandedForScroll(
     previousIndex: Int,
@@ -133,13 +285,34 @@ fun NotesRoot(repository: NotesRepository) {
     var selectedNoteId by rememberSaveable { mutableStateOf<Long?>(null) }
     var editorOrigin by rememberSaveable { mutableStateOf(AppScreen.NOTES) }
     var editorSession by rememberSaveable { mutableIntStateOf(0) }
+    val searchListState = rememberLazyListState()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
-    val motionEnabled = remember(context) {
-        runCatching {
-            Settings.Global.getFloat(context.contentResolver, Settings.Global.ANIMATOR_DURATION_SCALE, 1f) > 0f
-        }.getOrDefault(true)
+    val pinSnackbarController = remember(scope, snackbarHostState) {
+        PinSnackbarController(scope, snackbarHostState)
+    }
+    var motionEnabled by remember(context) { mutableStateOf(readAnimatorMotionEnabled(context)) }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, context) {
+        val observer = AnimatorDurationScaleObserver(
+            readMotionEnabled = { readAnimatorMotionEnabled(context) },
+            onMotionEnabledChanged = { motionEnabled = it }
+        )
+        if (usesAnimatorDurationScaleChangeListener(Build.VERSION.SDK_INT)) {
+            val subscription = registerAnimatorDurationScaleChangeListener { scale ->
+                motionEnabled = animatorMotionEnabledForScale(scale)
+            }
+            motionEnabled = readAnimatorMotionEnabled(context)
+            if (!subscription.registered) lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose {
+                subscription.unregister()
+                if (!subscription.registered) lifecycleOwner.lifecycle.removeObserver(observer)
+            }
+        } else {
+            lifecycleOwner.lifecycle.addObserver(observer)
+            onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        }
     }
 
     suspend fun showDeleteUndoSnackbar(deleted: Note) {
@@ -172,11 +345,35 @@ fun NotesRoot(repository: NotesRepository) {
         }
     }
 
+    suspend fun performPinOperation(
+        operation: suspend () -> PinChangeResult,
+        undo: suspend (PinChange) -> Boolean
+    ) {
+        val operationId = pinSnackbarController.beginOperation()
+        if (!pinSnackbarController.isLatest(operationId)) return
+        try {
+            pinSnackbarController.completeOperation(operationId, operation(), undo)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            pinSnackbarController.failOperation(operationId)
+        }
+    }
+
+    val onSetPinnedFromList: (Note, Boolean) -> Unit = { note, isPinned ->
+        scope.launch {
+            performPinOperation(
+                operation = { notesViewModel.changePinned(note, isPinned) },
+                undo = notesViewModel::undoPinned
+            )
+        }
+    }
+
     Box(Modifier.fillMaxSize()) {
         Crossfade(
             targetState = currentScreen,
             animationSpec = tween(durationMillis = if (motionEnabled) 160 else 0),
-            label = "Ayato Notes page transition"
+            label = "NoteFlow page transition"
         ) { screen ->
             when (screen) {
                 AppScreen.NOTES -> NotesListScreen(
@@ -195,12 +392,16 @@ fun NotesRoot(repository: NotesRepository) {
                         editorSession += 1
                         currentScreen = AppScreen.EDITOR
                     },
-                    onDeleteNote = onDeleteFromList
+                    onDeleteNote = onDeleteFromList,
+                    onSetPinned = onSetPinnedFromList
                 )
 
                 AppScreen.SEARCH -> SearchScreen(
                     viewModel = notesViewModel,
+                    listState = searchListState,
+                    motionEnabled = motionEnabled,
                     onDeleteNote = onDeleteFromList,
+                    onSetPinned = onSetPinnedFromList,
                     onBack = { currentScreen = AppScreen.NOTES },
                     onOpenNote = { id ->
                         editorOrigin = AppScreen.SEARCH
@@ -229,6 +430,14 @@ fun NotesRoot(repository: NotesRepository) {
                             currentScreen = AppScreen.NOTES
                             scope.launch { showDeleteUndoSnackbar(deleted) }
                         },
+                        onPinRequested = { isPinned ->
+                            scope.launch {
+                                performPinOperation(
+                                    operation = { editorViewModel.changePinned(isPinned) },
+                                    undo = editorViewModel::undoPinned
+                                )
+                            }
+                        },
                         onDeleteFailed = {
                             scope.launch { snackbarHostState.showSnackbar("删除失败，请重试") }
                         }
@@ -252,7 +461,8 @@ private fun NotesListScreen(
     onSearch: () -> Unit,
     onCreate: () -> Unit,
     onOpenNote: (Long) -> Unit,
-    onDeleteNote: (Note) -> Unit
+    onDeleteNote: (Note) -> Unit,
+    onSetPinned: (Note, Boolean) -> Unit
 ) {
     val notes by viewModel.notes.collectAsStateWithLifecycle()
     val listState = rememberLazyListState()
@@ -325,13 +535,13 @@ private fun NotesListScreen(
                 contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 12.dp, bottom = 112.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
-                items(notes, key = { it.id ?: 0L }) { note ->
-                    NoteCard(
-                        note = note,
-                        onClick = { note.id?.let(onOpenNote) },
-                        onDelete = { onDeleteNote(note) }
-                    )
-                }
+                noteSectionItems(
+                    sections = noteSections(notes),
+                    motionEnabled = motionEnabled,
+                    onOpenNote = onOpenNote,
+                    onDeleteNote = onDeleteNote,
+                    onSetPinned = onSetPinned
+                )
             }
         }
     }
@@ -378,11 +588,50 @@ private fun EmptyNotesState(modifier: Modifier = Modifier, onCreate: () -> Unit)
     }
 }
 
+private fun LazyListScope.noteSectionItems(
+    sections: List<NoteSection>,
+    motionEnabled: Boolean,
+    onOpenNote: (Long) -> Unit,
+    onDeleteNote: (Note) -> Unit,
+    onSetPinned: (Note, Boolean) -> Unit
+) {
+    sections.forEach { section ->
+        item(key = "section-${section.label}") {
+            Text(
+                text = section.label,
+                modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                style = MaterialTheme.typography.titleSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+        }
+        items(section.notes, key = { it.id ?: 0L }) { note ->
+            NoteCard(
+                note = note,
+                onClick = { note.id?.let(onOpenNote) },
+                onDelete = { onDeleteNote(note) },
+                onSetPinned = { isPinned -> onSetPinned(note, isPinned) },
+                motionEnabled = motionEnabled,
+                modifier = Modifier.animateItem(
+                    placementSpec = if (motionEnabled) spring(stiffness = Spring.StiffnessMediumLow) else null
+                )
+            )
+        }
+    }
+}
+
 @Composable
-private fun NoteCard(note: Note, onClick: () -> Unit, onDelete: () -> Unit) {
+private fun NoteCard(
+    note: Note,
+    onClick: () -> Unit,
+    onDelete: () -> Unit,
+    onSetPinned: (Boolean) -> Unit,
+    motionEnabled: Boolean,
+    modifier: Modifier = Modifier
+) {
     var menuExpanded by remember(note.id) { mutableStateOf(false) }
     Card(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
@@ -394,12 +643,46 @@ private fun NoteCard(note: Note, onClick: () -> Unit, onDelete: () -> Unit) {
             verticalAlignment = Alignment.Top
         ) {
             Column(Modifier.weight(1f).padding(top = 4.dp)) {
-                Text(
-                    text = note.title.ifBlank { "无标题笔记" },
-                    style = MaterialTheme.typography.titleLarge,
-                    fontWeight = FontWeight.Medium,
-                    maxLines = 1
-                )
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = note.title.ifBlank { "无标题笔记" },
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleLarge,
+                        fontWeight = FontWeight.Medium,
+                        maxLines = 1
+                    )
+                    AnimatedVisibility(
+                        visible = note.isPinned,
+                        enter = if (motionEnabled) {
+                            fadeIn(tween(140)) + scaleIn(initialScale = 0.85f, animationSpec = tween(140))
+                        } else EnterTransition.None,
+                        exit = if (motionEnabled) {
+                            fadeOut(tween(100)) + scaleOut(targetScale = 0.85f, animationSpec = tween(100))
+                        } else ExitTransition.None
+                    ) {
+                        Row(
+                            modifier = Modifier.semantics(mergeDescendants = true) {
+                                contentDescription = "已置顶"
+                            },
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Spacer(Modifier.width(6.dp))
+                            Icon(
+                                Icons.Default.PushPin,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.primary
+                            )
+                            Spacer(Modifier.width(4.dp))
+                            Text(
+                                "已置顶",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Medium,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
                 val preview = note.body.replace('\n', ' ').trim()
                 if (preview.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
@@ -429,6 +712,14 @@ private fun NoteCard(note: Note, onClick: () -> Unit, onDelete: () -> Unit) {
                 ) { Icon(Icons.Default.MoreVert, contentDescription = null) }
                 DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
                     DropdownMenuItem(
+                        text = { Text(pinActionLabel(note.isPinned)) },
+                        leadingIcon = { Icon(Icons.Default.PushPin, contentDescription = null) },
+                        onClick = {
+                            menuExpanded = false
+                            onSetPinned(!note.isPinned)
+                        }
+                    )
+                    DropdownMenuItem(
                         text = { Text("删除") },
                         leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null) },
                         onClick = {
@@ -445,9 +736,12 @@ private fun NoteCard(note: Note, onClick: () -> Unit, onDelete: () -> Unit) {
 @Composable
 private fun SearchScreen(
     viewModel: NotesViewModel,
+    listState: LazyListState,
+    motionEnabled: Boolean,
     onBack: () -> Unit,
     onOpenNote: (Long) -> Unit,
-    onDeleteNote: (Note) -> Unit
+    onDeleteNote: (Note) -> Unit,
+    onSetPinned: (Note, Boolean) -> Unit
 ) {
     val query by viewModel.searchQuery.collectAsStateWithLifecycle()
     val results by viewModel.searchResults.collectAsStateWithLifecycle()
@@ -507,17 +801,18 @@ private fun SearchScreen(
                     TextButton(onClick = viewModel::clearSearch) { Text("清除搜索") }
                 }
                 else -> LazyColumn(
+                    state = listState,
                     modifier = Modifier.fillMaxWidth().weight(1f),
                     contentPadding = PaddingValues(top = 16.dp, bottom = 24.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    items(results, key = { it.id ?: 0L }) { note ->
-                        NoteCard(
-                            note = note,
-                            onClick = { note.id?.let(onOpenNote) },
-                            onDelete = { onDeleteNote(note) }
-                        )
-                    }
+                    noteSectionItems(
+                        sections = noteSections(results),
+                        motionEnabled = motionEnabled,
+                        onOpenNote = onOpenNote,
+                        onDeleteNote = onDeleteNote,
+                        onSetPinned = onSetPinned
+                    )
                 }
             }
         }
@@ -546,7 +841,8 @@ private fun EditorScreen(
     onNoteIdAvailable: (Long) -> Unit,
     onBack: () -> Unit,
     onDeleted: (Note) -> Unit,
-    onDeleteFailed: () -> Unit
+    onDeleteFailed: () -> Unit,
+    onPinRequested: (Boolean) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
@@ -576,6 +872,15 @@ private fun EditorScreen(
                                 modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).semantics { contentDescription = "更多选项" }
                             ) { Icon(Icons.Default.MoreVert, contentDescription = null) }
                             DropdownMenu(expanded = menuExpanded, onDismissRequest = { menuExpanded = false }) {
+                                DropdownMenuItem(
+                                    text = { Text(pinActionLabel(state.isPinned)) },
+                                    leadingIcon = { Icon(Icons.Default.PushPin, contentDescription = null) },
+                                    onClick = {
+                                        menuExpanded = false
+                                        val isPinned = !state.isPinned
+                                        onPinRequested(isPinned)
+                                    }
+                                )
                                 DropdownMenuItem(
                                     text = { Text("删除笔记") },
                                     leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null) },

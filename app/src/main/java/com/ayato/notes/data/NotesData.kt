@@ -11,9 +11,14 @@ import androidx.room3.PrimaryKey
 import androidx.room3.Query
 import androidx.room3.Room
 import androidx.room3.RoomDatabase
+import androidx.room3.migration.Migration
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.async.executeSQL
 import androidx.sqlite.driver.AndroidSQLiteDriver
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 @Entity(tableName = "notes")
 data class NoteEntity(
@@ -24,12 +29,14 @@ data class NoteEntity(
     @ColumnInfo(name = "updated_at")
     val updatedAt: Long,
     @ColumnInfo(name = "created_at")
-    val createdAt: Long
+    val createdAt: Long,
+    @ColumnInfo(name = "is_pinned", defaultValue = "0")
+    val isPinned: Boolean = false
 )
 
 @Dao
 interface NoteDao {
-    @Query("SELECT * FROM notes ORDER BY updated_at DESC, id DESC")
+    @Query("SELECT * FROM notes ORDER BY is_pinned DESC, updated_at DESC, id DESC")
     fun observeAll(): Flow<List<NoteEntity>>
 
     @Query(
@@ -37,7 +44,7 @@ interface NoteDao {
         SELECT * FROM notes
         WHERE title LIKE '%' || :term || '%' ESCAPE '\'
             OR body LIKE '%' || :term || '%' ESCAPE '\'
-        ORDER BY updated_at DESC, id DESC
+        ORDER BY is_pinned DESC, updated_at DESC, id DESC
         """
     )
     fun search(term: String): Flow<List<NoteEntity>>
@@ -48,13 +55,27 @@ interface NoteDao {
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(note: NoteEntity): Long
 
+    @Query("UPDATE notes SET is_pinned = :isPinned WHERE id = :id")
+    suspend fun setPinned(id: Long, isPinned: Boolean): Int
+
+    @Query("UPDATE notes SET is_pinned = :restoreTo WHERE id = :id AND is_pinned = :expected")
+    suspend fun restorePinned(id: Long, expected: Boolean, restoreTo: Boolean): Int
+
     @Query("DELETE FROM notes WHERE id = :id")
     suspend fun deleteById(id: Long)
 }
 
-@Database(entities = [NoteEntity::class], version = 1, exportSchema = true)
+@Database(entities = [NoteEntity::class], version = 2, exportSchema = true)
 abstract class NotesDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
+}
+
+val MIGRATION_1_2 = object : Migration(1, 2) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.executeSQL(
+            "ALTER TABLE notes ADD COLUMN is_pinned INTEGER NOT NULL DEFAULT 0"
+        )
+    }
 }
 
 data class Note(
@@ -62,18 +83,38 @@ data class Note(
     val title: String,
     val body: String,
     val updatedAt: Long,
-    val createdAt: Long
+    val createdAt: Long,
+    val isPinned: Boolean = false
 )
+
+data class PinChange(
+    val noteId: Long,
+    val previousIsPinned: Boolean,
+    val isPinned: Boolean,
+    val revision: Long
+)
+
+sealed interface PinChangeResult {
+    data class Changed(val change: PinChange) : PinChangeResult
+    data class AlreadyInRequestedState(val isPinned: Boolean) : PinChangeResult
+    data object Failed : PinChangeResult
+}
 
 interface NotesRepository {
     fun observeAll(): Flow<List<Note>>
     fun search(term: String): Flow<List<Note>>
     suspend fun getById(id: Long): Note?
     suspend fun upsert(note: Note): Note
+    suspend fun setPinned(id: Long, isPinned: Boolean): Boolean
+    suspend fun changePinned(id: Long, isPinned: Boolean): PinChangeResult
+    suspend fun undoPinned(change: PinChange): Boolean
     suspend fun deleteById(id: Long)
 }
 
 class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
+    private val pinMutex = Mutex()
+    private val pinRevisions = mutableMapOf<Long, Long>()
+
     override fun observeAll(): Flow<List<Note>> = dao.observeAll().map { rows -> rows.map(NoteEntity::toNote) }
 
     override fun search(term: String): Flow<List<Note>> =
@@ -85,13 +126,57 @@ class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
 
     override suspend fun getById(id: Long): Note? = dao.getById(id)?.toNote()
 
-    override suspend fun upsert(note: Note): Note {
-        val row = note.toEntity()
+    override suspend fun upsert(note: Note): Note = pinMutex.withLock {
+        val existing = note.id?.let { dao.getById(it) }
+        val row = note.toEntity().copy(isPinned = existing?.isPinned ?: note.isPinned)
         val id = dao.upsert(row)
-        return row.copy(id = id).toNote()
+        if (existing == null) nextPinRevision(id)
+        row.copy(id = id).toNote()
     }
 
-    override suspend fun deleteById(id: Long) = dao.deleteById(id)
+    override suspend fun setPinned(id: Long, isPinned: Boolean): Boolean = pinMutex.withLock {
+        val existing = dao.getById(id) ?: return@withLock false
+        val succeeded = existing.isPinned == isPinned || dao.setPinned(id, isPinned) > 0
+        if (succeeded) nextPinRevision(id)
+        succeeded
+    }
+
+    override suspend fun changePinned(id: Long, isPinned: Boolean): PinChangeResult = pinMutex.withLock {
+        val existing = dao.getById(id) ?: return@withLock PinChangeResult.Failed
+        if (existing.isPinned == isPinned) {
+            nextPinRevision(id)
+            return@withLock PinChangeResult.AlreadyInRequestedState(isPinned)
+        }
+        if (dao.setPinned(id, isPinned) <= 0) return@withLock PinChangeResult.Failed
+        PinChangeResult.Changed(
+            PinChange(
+                noteId = id,
+                previousIsPinned = existing.isPinned,
+                isPinned = isPinned,
+                revision = nextPinRevision(id)
+            )
+        )
+    }
+
+    override suspend fun undoPinned(change: PinChange): Boolean = pinMutex.withLock {
+        if (pinRevisions[change.noteId] != change.revision) return@withLock false
+        val restored = dao.restorePinned(
+            id = change.noteId,
+            expected = change.isPinned,
+            restoreTo = change.previousIsPinned
+        ) > 0
+        if (restored) nextPinRevision(change.noteId)
+        restored
+    }
+
+    override suspend fun deleteById(id: Long) = pinMutex.withLock {
+        dao.deleteById(id)
+        nextPinRevision(id)
+        Unit
+    }
+
+    private fun nextPinRevision(id: Long): Long =
+        ((pinRevisions[id] ?: 0L) + 1L).also { pinRevisions[id] = it }
 }
 
 internal fun escapeSqlLikeTerm(term: String): String =
@@ -102,7 +187,8 @@ private fun NoteEntity.toNote() = Note(
     title = title,
     body = body,
     updatedAt = updatedAt,
-    createdAt = createdAt
+    createdAt = createdAt,
+    isPinned = isPinned
 )
 
 private fun Note.toEntity() = NoteEntity(
@@ -110,12 +196,14 @@ private fun Note.toEntity() = NoteEntity(
     title = title,
     body = body,
     updatedAt = updatedAt,
-    createdAt = createdAt
+    createdAt = createdAt,
+    isPinned = isPinned
 )
 
 class NotesApplication : android.app.Application() {
     val repository: NotesRepository by lazy {
         val database = Room.databaseBuilder<NotesDatabase>(applicationContext, "ayato-notes.db")
+            .addMigrations(MIGRATION_1_2)
             .setDriver(AndroidSQLiteDriver())
             .build()
         RoomNotesRepository(database.noteDao())

@@ -14,5 +14,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "AyatoNotes"
+rootProject.name = "NoteFlow"
 include(":app")

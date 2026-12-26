@@ -12,7 +12,7 @@ class NotesActivity : ComponentActivity() {
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val repository = (application as NotesApplication).repository
         setContent {
-            AyatoNotesTheme {
+            NoteFlowTheme {
                 NotesRoot(repository = repository)
             }
         }

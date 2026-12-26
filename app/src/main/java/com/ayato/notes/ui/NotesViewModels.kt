@@ -7,6 +7,8 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.ayato.notes.data.Note
+import com.ayato.notes.data.PinChange
+import com.ayato.notes.data.PinChangeResult
 import com.ayato.notes.data.NotesRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -34,6 +36,7 @@ class NotesViewModel(private val repository: NotesRepository) : ViewModel() {
     private val _searchResults = MutableStateFlow<List<Note>>(emptyList())
     val searchResults: StateFlow<List<Note>> = _searchResults.asStateFlow()
     private var searchJob: Job? = null
+    private val pinMutex = Mutex()
 
     fun onSearchQueryChanged(value: String) {
         _searchQuery.value = value
@@ -50,6 +53,19 @@ class NotesViewModel(private val repository: NotesRepository) : ViewModel() {
     }
 
     fun clearSearch() = onSearchQueryChanged("")
+
+    suspend fun setPinned(note: Note, isPinned: Boolean): Boolean {
+        val id = checkNotNull(note.id) { "Cannot pin a note without a persisted ID" }
+        return pinMutex.withLock { repository.setPinned(id, isPinned) }
+    }
+
+    suspend fun changePinned(note: Note, isPinned: Boolean): PinChangeResult {
+        val id = checkNotNull(note.id) { "Cannot pin a note without a persisted ID" }
+        return pinMutex.withLock { repository.changePinned(id, isPinned) }
+    }
+
+    suspend fun undoPinned(change: PinChange): Boolean =
+        pinMutex.withLock { repository.undoPinned(change) }
 
     suspend fun delete(note: Note): Note {
         val id = checkNotNull(note.id) { "Cannot delete a note without a persisted ID" }
@@ -78,6 +94,7 @@ data class EditorUiState(
     val body: String = "",
     val updatedAt: Long = System.currentTimeMillis(),
     val createdAt: Long = System.currentTimeMillis(),
+    val isPinned: Boolean = false,
     val version: Long = 0,
     val savedVersion: Long = 0,
     val isLoading: Boolean = false,
@@ -121,6 +138,7 @@ class EditorViewModel(
                             body = note.body,
                             updatedAt = note.updatedAt,
                             createdAt = note.createdAt,
+                            isPinned = note.isPinned,
                             isLoading = false,
                             saveStatus = SaveStatus.SAVED
                         )
@@ -146,6 +164,41 @@ class EditorViewModel(
         val current = _uiState.value
         _uiState.value = current.copy(body = value, version = current.version + 1, saveStatus = SaveStatus.SAVING)
         scheduleSave()
+    }
+
+    suspend fun setPinned(isPinned: Boolean): Boolean = saveMutex.withLock {
+        val current = _uiState.value
+        if (current.isLoading || current.loadFailed) return@withLock false
+        val noteId = current.noteId ?: return@withLock false
+        if (current.isPinned == isPinned) return@withLock true
+        if (!repository.setPinned(noteId, isPinned)) return@withLock false
+        _uiState.value = _uiState.value.copy(isPinned = isPinned)
+        true
+    }
+
+    suspend fun changePinned(isPinned: Boolean): PinChangeResult = saveMutex.withLock {
+        val current = _uiState.value
+        if (current.isLoading || current.loadFailed) return@withLock PinChangeResult.Failed
+        val noteId = current.noteId ?: return@withLock PinChangeResult.Failed
+        when (val result = repository.changePinned(noteId, isPinned)) {
+            is PinChangeResult.Changed -> {
+                _uiState.value = _uiState.value.copy(isPinned = result.change.isPinned)
+                result
+            }
+            is PinChangeResult.AlreadyInRequestedState -> {
+                _uiState.value = _uiState.value.copy(isPinned = result.isPinned)
+                result
+            }
+            PinChangeResult.Failed -> result
+        }
+    }
+
+    suspend fun undoPinned(change: PinChange): Boolean = saveMutex.withLock {
+        val current = _uiState.value
+        if (current.noteId != change.noteId || current.isPinned != change.isPinned) return@withLock false
+        val restored = repository.undoPinned(change)
+        if (restored) _uiState.value = _uiState.value.copy(isPinned = change.previousIsPinned)
+        restored
     }
 
     private fun scheduleSave(delayMillis: Long = 400) {
@@ -186,7 +239,8 @@ class EditorViewModel(
                         title = snapshot.title,
                         body = snapshot.body,
                         updatedAt = now,
-                        createdAt = snapshot.createdAt
+                        createdAt = snapshot.createdAt,
+                        isPinned = snapshot.isPinned
                     )
                 )
                 val savedId = checkNotNull(saved.id) { "Repository upsert must return a note ID" }
@@ -195,6 +249,7 @@ class EditorViewModel(
                     noteId = savedId,
                     updatedAt = saved.updatedAt,
                     createdAt = saved.createdAt,
+                    isPinned = saved.isPinned,
                     savedVersion = maxOf(_uiState.value.savedVersion, snapshot.version),
                     saveStatus = if (_uiState.value.version == snapshot.version) SaveStatus.SAVED else SaveStatus.SAVING
                 )
@@ -218,7 +273,8 @@ class EditorViewModel(
                 title = current.title,
                 body = current.body,
                 updatedAt = current.updatedAt,
-                createdAt = current.createdAt
+                createdAt = current.createdAt,
+                isPinned = current.isPinned
             )
             withContext(NonCancellable) { repository.deleteById(id) }
             deleted
