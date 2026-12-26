@@ -7,6 +7,7 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.ayato.notes.data.Note
+import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.NoteUnavailableException
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
@@ -111,6 +112,7 @@ data class EditorUiState(
     val updatedAt: Long = System.currentTimeMillis(),
     val createdAt: Long = System.currentTimeMillis(),
     val isPinned: Boolean = false,
+    val colorKey: Int = NoteColor.DEFAULT.key,
     val version: Long = 0,
     val savedVersion: Long = 0,
     val isLoading: Boolean = false,
@@ -119,8 +121,12 @@ data class EditorUiState(
 )
 
 object EditorSavePolicy {
-    fun shouldPersist(noteId: Long?, title: String, body: String): Boolean =
-        noteId != null || title.isNotBlank() || body.isNotBlank()
+    fun shouldPersist(
+        noteId: Long?,
+        title: String,
+        body: String,
+        colorKey: Int = NoteColor.DEFAULT.key
+    ): Boolean = noteId != null || title.isNotBlank() || body.isNotBlank() || colorKey != NoteColor.DEFAULT.key
 }
 
 class EditorViewModel(
@@ -155,6 +161,7 @@ class EditorViewModel(
                             updatedAt = note.updatedAt,
                             createdAt = note.createdAt,
                             isPinned = note.isPinned,
+                            colorKey = note.colorKey,
                             isLoading = false,
                             saveStatus = SaveStatus.SAVED
                         )
@@ -179,6 +186,19 @@ class EditorViewModel(
         if (_uiState.value.isLoading || _uiState.value.loadFailed) return
         val current = _uiState.value
         _uiState.value = current.copy(body = value, version = current.version + 1, saveStatus = SaveStatus.SAVING)
+        scheduleSave()
+    }
+
+    fun onColorChanged(colorKey: Int) {
+        if (_uiState.value.isLoading || _uiState.value.loadFailed) return
+        if (NoteColor.fromKey(colorKey).key != colorKey) return
+        val current = _uiState.value
+        if (current.colorKey == colorKey) return
+        _uiState.value = current.copy(
+            colorKey = colorKey,
+            version = current.version + 1,
+            saveStatus = SaveStatus.SAVING
+        )
         scheduleSave()
     }
 
@@ -240,7 +260,13 @@ class EditorViewModel(
         if (snapshot.isLoading || snapshot.loadFailed) return@withLock false
         if (snapshot.version <= snapshot.savedVersion) return@withLock true
 
-        if (!EditorSavePolicy.shouldPersist(snapshot.noteId, snapshot.title, snapshot.body)) {
+        if (!EditorSavePolicy.shouldPersist(
+                snapshot.noteId,
+                snapshot.title,
+                snapshot.body,
+                snapshot.colorKey
+            )
+        ) {
             _uiState.value = snapshot.copy(savedVersion = snapshot.version, saveStatus = SaveStatus.SAVED)
             return@withLock true
         }
@@ -256,7 +282,8 @@ class EditorViewModel(
                         body = snapshot.body,
                         updatedAt = now,
                         createdAt = snapshot.createdAt,
-                        isPinned = snapshot.isPinned
+                        isPinned = snapshot.isPinned,
+                        colorKey = snapshot.colorKey
                     )
                 )
                 val savedId = checkNotNull(saved.id) { "Repository upsert must return a note ID" }
@@ -266,6 +293,7 @@ class EditorViewModel(
                     updatedAt = saved.updatedAt,
                     createdAt = saved.createdAt,
                     isPinned = saved.isPinned,
+                    colorKey = saved.colorKey,
                     savedVersion = maxOf(_uiState.value.savedVersion, snapshot.version),
                     saveStatus = if (_uiState.value.version == snapshot.version) SaveStatus.SAVED else SaveStatus.SAVING
                 )
@@ -293,7 +321,8 @@ class EditorViewModel(
                 body = current.body,
                 updatedAt = current.updatedAt,
                 createdAt = current.createdAt,
-                isPinned = current.isPinned
+                isPinned = current.isPinned,
+                colorKey = current.colorKey
             )
             val wasDeleted = withContext(NonCancellable) { repository.softDelete(id) }
             check(wasDeleted) { "Note is no longer active" }

@@ -2,6 +2,7 @@ package com.ayato.notes.ui
 
 import androidx.lifecycle.SavedStateHandle
 import com.ayato.notes.data.Note
+import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.NoteUnavailableException
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
@@ -62,6 +63,39 @@ class EditorViewModelTest {
         assertEquals(repository.notes.value.single().id, viewModel.uiState.value.noteId)
         assertEquals(repository.notes.value.single().id, savedStateHandle.get<Long>(EditorViewModel.NOTE_ID_STATE_KEY))
         assertEquals(SaveStatus.SAVED, viewModel.uiState.value.saveStatus)
+    }
+
+    @Test
+    fun colorChangeIsDebouncedAndSavedToAnExistingNote() = runTest(dispatcher) {
+        val original = Note(id = 44L, title = "Color", body = "Body", updatedAt = 10L, createdAt = 5L)
+        repository.notes.value = listOf(original)
+        val editor = newEditor(initialNoteId = 44L)
+        advanceUntilIdle()
+
+        editor.onColorChanged(NoteColor.TERTIARY.key)
+        assertEquals(SaveStatus.SAVING, editor.uiState.value.saveStatus)
+        advanceTimeBy(399)
+        runCurrent()
+        assertEquals(0, repository.writeCount)
+
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(NoteColor.TERTIARY.key, repository.notes.value.single().colorKey)
+        assertEquals(SaveStatus.SAVED, editor.uiState.value.saveStatus)
+    }
+
+    @Test
+    fun selectingAColorPersistsAnOtherwiseBlankDraft() = runTest(dispatcher) {
+        val editor = newEditor()
+
+        editor.onColorChanged(NoteColor.WARM.key)
+        advanceTimeBy(400)
+        runCurrent()
+
+        assertEquals(1, repository.writeCount)
+        assertEquals("", repository.notes.value.single().title)
+        assertEquals("", repository.notes.value.single().body)
+        assertEquals(NoteColor.WARM.key, repository.notes.value.single().colorKey)
     }
 
     @Test
@@ -136,6 +170,7 @@ class EditorViewModelTest {
         assertTrue(viewModel.flush())
         assertEquals(0, repository.writeCount)
         assertFalse(EditorSavePolicy.shouldPersist(null, "", "  \n"))
+        assertTrue(EditorSavePolicy.shouldPersist(null, "", "", NoteColor.PRIMARY.key))
     }
 
     @Test

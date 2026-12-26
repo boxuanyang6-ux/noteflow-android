@@ -70,6 +70,28 @@ class NotesRepositoryTest {
     }
 
     @Test
+    fun noteColorPersistsAcrossInsertUpdateAndRead() = runBlocking {
+        val inserted = repository.upsert(
+            Note(
+                title = "Colored",
+                body = "Keep this note",
+                updatedAt = 30,
+                createdAt = 10,
+                colorKey = NoteColor.PRIMARY.key
+            )
+        )
+        assertEquals(NoteColor.PRIMARY.key, inserted.colorKey)
+
+        val updated = repository.upsert(
+            inserted.copy(body = "Updated", colorKey = NoteColor.WARM.key)
+        )
+
+        assertEquals(NoteColor.WARM.key, updated.colorKey)
+        assertEquals(NoteColor.WARM.key, repository.getById(requireNotNull(inserted.id))?.colorKey)
+        assertEquals(NoteColor.WARM.key, repository.observeAll().first().single().colorKey)
+    }
+
+    @Test
     fun searchUsesSingleCharacterEscapeAndTreatsLikeMetacharactersLiterally() = runBlocking {
         val literal = repository.upsert(
             Note(title = "100%_match\\", body = "", updatedAt = 20, createdAt = 10)

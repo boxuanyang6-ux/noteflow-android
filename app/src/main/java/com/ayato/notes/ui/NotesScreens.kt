@@ -20,7 +20,9 @@ import androidx.compose.animation.scaleIn
 import androidx.compose.animation.scaleOut
 import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,6 +44,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
@@ -64,6 +67,7 @@ import androidx.compose.material3.CenterAlignedTopAppBar
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -99,6 +103,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -113,6 +118,7 @@ import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ayato.notes.data.Note
+import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
 import com.ayato.notes.data.NotesRepository
@@ -135,6 +141,9 @@ internal fun noteSections(notes: List<Note>): List<NoteSection> = buildList {
     if (pinned.isNotEmpty()) add(NoteSection("已置顶", pinned))
     if (others.isNotEmpty()) add(NoteSection("其他笔记", others))
 }
+
+internal fun filterNotesByColor(notes: List<Note>, colorKey: Int?): List<Note> =
+    if (colorKey == null) notes else notes.filter { it.colorKey == colorKey }
 
 internal fun editorBackTarget(origin: AppScreen): AppScreen =
     if (origin == AppScreen.SEARCH) AppScreen.SEARCH else AppScreen.NOTES
@@ -515,6 +524,10 @@ private fun NotesListScreen(
     onSetPinned: (Note, Boolean) -> Unit
 ) {
     val notes by viewModel.notes.collectAsStateWithLifecycle()
+    var selectedColorKey by rememberSaveable { mutableStateOf<Int?>(null) }
+    val visibleNotes = remember(notes, selectedColorKey) {
+        filterNotesByColor(notes, selectedColorKey)
+    }
     val listState = rememberLazyListState()
     var fabExpanded by remember { mutableStateOf(true) }
     LaunchedEffect(listState) {
@@ -536,25 +549,51 @@ private fun NotesListScreen(
     Scaffold(
         containerColor = MaterialTheme.colorScheme.background,
         topBar = {
-            TopAppBar(
-                title = { Text("笔记", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) },
-                actions = {
-                    IconButton(
-                        onClick = onOpenTrash,
-                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).semantics { contentDescription = "打开回收站" }
-                    ) {
-                        Icon(Icons.Default.Delete, contentDescription = null)
+            Column {
+                TopAppBar(
+                    title = { Text("笔记", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) },
+                    actions = {
+                        IconButton(
+                            onClick = onOpenTrash,
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .semantics { contentDescription = "打开回收站" }
+                        ) {
+                            Icon(Icons.Default.Delete, contentDescription = null)
+                        }
+                        IconButton(
+                            onClick = onSearch,
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .semantics { contentDescription = "搜索笔记" }
+                        ) {
+                            Icon(Icons.Default.Search, contentDescription = null)
+                        }
+                        Spacer(Modifier.width(8.dp))
+                    },
+                    colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
+                )
+                LazyRow(
+                    contentPadding = PaddingValues(horizontal = 22.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    item(key = "all-note-colors") {
+                        FilterChip(
+                            selected = selectedColorKey == null,
+                            onClick = { selectedColorKey = null },
+                            label = { Text("全部") }
+                        )
                     }
-                    IconButton(
-                        onClick = onSearch,
-                        modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp).semantics { contentDescription = "搜索笔记" }
-                    ) {
-                        Icon(Icons.Default.Search, contentDescription = null)
+                    items(NoteColor.entries, key = NoteColor::key) { color ->
+                        FilterChip(
+                            selected = selectedColorKey == color.key,
+                            onClick = { selectedColorKey = color.key },
+                            label = { Text(color.label) },
+                            modifier = Modifier.semantics {
+                                contentDescription = "按${color.label}筛选笔记"
+                            }
+                        )
                     }
-                    Spacer(Modifier.width(8.dp))
-                },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
-            )
+                }
+            }
         },
         floatingActionButton = {
             ExtendedFloatingActionButton(
@@ -579,11 +618,21 @@ private fun NotesListScreen(
             )
         }
     ) { innerPadding ->
-        if (notes.isEmpty()) {
+        if (visibleNotes.isEmpty() && selectedColorKey == null) {
             EmptyNotesState(
                 modifier = Modifier.fillMaxSize().padding(innerPadding),
                 onCreate = onCreate
             )
+        } else if (visibleNotes.isEmpty()) {
+            Column(
+                modifier = Modifier.fillMaxSize().padding(innerPadding).padding(28.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.Center
+            ) {
+                Text("这个颜色下还没有笔记", style = MaterialTheme.typography.titleLarge)
+                Spacer(Modifier.height(8.dp))
+                TextButton(onClick = { selectedColorKey = null }) { Text("清除筛选") }
+            }
         } else {
             LazyColumn(
                 state = listState,
@@ -592,7 +641,7 @@ private fun NotesListScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 noteSectionItems(
-                    sections = noteSections(notes),
+                    sections = noteSections(visibleNotes),
                     motionEnabled = motionEnabled,
                     onOpenNote = onOpenNote,
                     onDeleteNote = onDeleteNote,
@@ -725,7 +774,10 @@ private fun DeletedNoteCard(
     Card(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        colors = CardDefaults.cardColors(
+            containerColor = noteColorContainer(note.colorKey),
+            contentColor = noteColorForeground(note.colorKey)
+        ),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 20.dp, vertical = 16.dp)) {
@@ -752,7 +804,7 @@ private fun DeletedNoteCard(
                 Text(
                     text = preview,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = noteColorSecondaryForeground(note.colorKey),
                     maxLines = 2
                 )
             }
@@ -864,7 +916,10 @@ private fun NoteCard(
     Card(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainerLow),
+        colors = CardDefaults.cardColors(
+            containerColor = noteColorContainer(note.colorKey),
+            contentColor = noteColorForeground(note.colorKey)
+        ),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
         Row(
@@ -920,7 +975,7 @@ private fun NoteCard(
                     Text(
                         text = preview,
                         style = MaterialTheme.typography.bodyLarge,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        color = noteColorSecondaryForeground(note.colorKey),
                         maxLines = 2
                     )
                 }
@@ -932,7 +987,7 @@ private fun NoteCard(
                         DateUtils.MINUTE_IN_MILLIS
                     ).toString(),
                     style = MaterialTheme.typography.labelMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    color = noteColorSecondaryForeground(note.colorKey),
                 )
             }
             Box {
@@ -1084,7 +1139,7 @@ private fun EditorScreen(
     BackHandler(onBack = onBack)
 
     Scaffold(
-        containerColor = MaterialTheme.colorScheme.background,
+        containerColor = noteColorContainer(state.colorKey),
         topBar = {
             TopAppBar(
                 navigationIcon = {
@@ -1133,7 +1188,12 @@ private fun EditorScreen(
                     }
                     Spacer(Modifier.width(4.dp))
                 },
-                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.background)
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = noteColorContainer(state.colorKey),
+                    titleContentColor = noteColorForeground(state.colorKey),
+                    navigationIconContentColor = noteColorForeground(state.colorKey),
+                    actionIconContentColor = noteColorForeground(state.colorKey)
+                )
             )
         }
     ) { innerPadding ->
@@ -1168,15 +1228,21 @@ private fun EditorScreen(
                         fontSize = 28.sp,
                         lineHeight = 36.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = noteColorForeground(state.colorKey)
                     ),
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(androidx.compose.ui.focus.FocusDirection.Down) }),
-                    colors = editorTextFieldColors()
+                    colors = editorTextFieldColors(state.colorKey)
                 )
                 Spacer(Modifier.height(12.dp))
-                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                NoteColorPalette(
+                    selectedColorKey = state.colorKey,
+                    enabled = !state.isLoading,
+                    onColorSelected = viewModel::onColorChanged
+                )
+                Spacer(Modifier.height(8.dp))
+                HorizontalDivider(color = noteColorSecondaryForeground(state.colorKey).copy(alpha = 0.45f))
                 Spacer(Modifier.height(8.dp))
                 TextField(
                     value = state.body,
@@ -1184,14 +1250,14 @@ private fun EditorScreen(
                     modifier = Modifier.fillMaxWidth().heightIn(min = 320.dp)
                         .semantics { contentDescription = "笔记正文" },
                     enabled = !state.isLoading,
-                    placeholder = { Text("写下你的想法…", color = MaterialTheme.colorScheme.onSurfaceVariant) },
+                    placeholder = { Text("写下你的想法…", color = noteColorSecondaryForeground(state.colorKey)) },
                     textStyle = MaterialTheme.typography.bodyLarge.copy(
                         fontSize = 16.sp,
                         lineHeight = 24.sp,
-                        color = MaterialTheme.colorScheme.onSurface
+                        color = noteColorForeground(state.colorKey)
                     ),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
-                    colors = editorTextFieldColors()
+                    colors = editorTextFieldColors(state.colorKey)
                 )
             }
         }
@@ -1226,14 +1292,95 @@ private fun SaveStatusLabel(status: SaveStatus, isLoading: Boolean, onRetry: () 
 }
 
 @Composable
-private fun editorTextFieldColors() = TextFieldDefaults.colors(
+private fun NoteColorPalette(
+    selectedColorKey: Int,
+    enabled: Boolean,
+    onColorSelected: (Int) -> Unit
+) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Text(
+            text = "颜色",
+            modifier = Modifier.width(44.dp),
+            style = MaterialTheme.typography.labelLarge,
+            color = noteColorSecondaryForeground(selectedColorKey)
+        )
+        LazyRow(
+            modifier = Modifier.weight(1f),
+            horizontalArrangement = Arrangement.spacedBy(4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            items(NoteColor.entries.toList(), key = NoteColor::key) { color ->
+                val isSelected = color.key == selectedColorKey
+                IconButton(
+                    enabled = enabled,
+                    onClick = { onColorSelected(color.key) },
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .semantics {
+                            contentDescription = "笔记颜色：${color.label}"
+                            selected = isSelected
+                        }
+                ) {
+                    Box(
+                        modifier = Modifier.size(26.dp)
+                            .background(noteColorContainer(color.key), CircleShape)
+                            .border(
+                                width = if (isSelected) 2.dp else 1.dp,
+                                color = if (isSelected) noteColorForeground(color.key) else MaterialTheme.colorScheme.outlineVariant,
+                                shape = CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (isSelected) {
+                            Icon(
+                                Icons.Default.CheckCircle,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = noteColorForeground(color.key)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun noteColorContainer(colorKey: Int): Color = when (NoteColor.fromKey(colorKey)) {
+    NoteColor.DEFAULT -> MaterialTheme.colorScheme.surfaceContainerLow
+    NoteColor.PRIMARY -> MaterialTheme.colorScheme.primaryContainer
+    NoteColor.SECONDARY -> MaterialTheme.colorScheme.secondaryContainer
+    NoteColor.TERTIARY -> MaterialTheme.colorScheme.tertiaryContainer
+    NoteColor.WARM -> MaterialTheme.colorScheme.errorContainer
+}
+
+@Composable
+private fun noteColorForeground(colorKey: Int): Color = when (NoteColor.fromKey(colorKey)) {
+    NoteColor.DEFAULT -> MaterialTheme.colorScheme.onSurface
+    NoteColor.PRIMARY -> MaterialTheme.colorScheme.onPrimaryContainer
+    NoteColor.SECONDARY -> MaterialTheme.colorScheme.onSecondaryContainer
+    NoteColor.TERTIARY -> MaterialTheme.colorScheme.onTertiaryContainer
+    NoteColor.WARM -> MaterialTheme.colorScheme.onErrorContainer
+}
+
+@Composable
+private fun noteColorSecondaryForeground(colorKey: Int): Color = when (NoteColor.fromKey(colorKey)) {
+    NoteColor.DEFAULT -> MaterialTheme.colorScheme.onSurfaceVariant
+    NoteColor.PRIMARY -> MaterialTheme.colorScheme.onPrimaryContainer
+    NoteColor.SECONDARY -> MaterialTheme.colorScheme.onSecondaryContainer
+    NoteColor.TERTIARY -> MaterialTheme.colorScheme.onTertiaryContainer
+    NoteColor.WARM -> MaterialTheme.colorScheme.onErrorContainer
+}
+
+@Composable
+private fun editorTextFieldColors(colorKey: Int) = TextFieldDefaults.colors(
     focusedContainerColor = Color.Transparent,
     unfocusedContainerColor = Color.Transparent,
     disabledContainerColor = Color.Transparent,
     focusedIndicatorColor = Color.Transparent,
     unfocusedIndicatorColor = Color.Transparent,
     disabledIndicatorColor = Color.Transparent,
-    focusedTextColor = MaterialTheme.colorScheme.onSurface,
-    unfocusedTextColor = MaterialTheme.colorScheme.onSurface,
-    disabledTextColor = MaterialTheme.colorScheme.onSurface
+    focusedTextColor = noteColorForeground(colorKey),
+    unfocusedTextColor = noteColorForeground(colorKey),
+    disabledTextColor = noteColorForeground(colorKey)
 )

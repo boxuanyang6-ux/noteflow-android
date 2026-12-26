@@ -4,6 +4,7 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleOwner
 import androidx.compose.material3.SnackbarHostState
 import com.ayato.notes.data.Note
+import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
 import kotlinx.coroutines.CompletableDeferred
@@ -47,6 +48,33 @@ class NotesListBehaviorTest {
         assertEquals(listOf(firstOther, secondOther), sections[1].notes)
         assertEquals(listOf("已置顶"), noteSections(listOf(pinned)).map(NoteSection::label))
         assertEquals(listOf("其他笔记"), noteSections(listOf(firstOther)).map(NoteSection::label))
+    }
+
+    @Test
+    fun colorFilterReturnsAllNotesOrOnlyTheSelectedColor() {
+        val default = Note(id = 1L, title = "Default", body = "", updatedAt = 30L, createdAt = 10L)
+        val secondary = Note(
+            id = 2L,
+            title = "Secondary",
+            body = "",
+            updatedAt = 20L,
+            createdAt = 10L,
+            colorKey = NoteColor.SECONDARY.key
+        )
+        val warm = Note(
+            id = 3L,
+            title = "Warm",
+            body = "",
+            updatedAt = 10L,
+            createdAt = 10L,
+            colorKey = NoteColor.WARM.key
+        )
+        val notes = listOf(default, secondary, warm)
+
+        assertEquals(notes, filterNotesByColor(notes, null))
+        assertEquals(listOf(default), filterNotesByColor(notes, NoteColor.DEFAULT.key))
+        assertEquals(listOf(secondary), filterNotesByColor(notes, NoteColor.SECONDARY.key))
+        assertTrue(filterNotesByColor(notes, 99).isEmpty())
     }
 
     @Test

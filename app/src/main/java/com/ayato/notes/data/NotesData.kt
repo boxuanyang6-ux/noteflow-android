@@ -20,6 +20,18 @@ import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
+enum class NoteColor(val key: Int, val label: String) {
+    DEFAULT(0, "默认"),
+    PRIMARY(1, "主色"),
+    SECONDARY(2, "辅色"),
+    TERTIARY(3, "强调色"),
+    WARM(4, "暖色");
+
+    companion object {
+        fun fromKey(key: Int): NoteColor = entries.firstOrNull { it.key == key } ?: DEFAULT
+    }
+}
+
 @Entity(tableName = "notes")
 data class NoteEntity(
     @PrimaryKey(autoGenerate = true)
@@ -33,7 +45,9 @@ data class NoteEntity(
     @ColumnInfo(name = "is_pinned", defaultValue = "0")
     val isPinned: Boolean = false,
     @ColumnInfo(name = "is_deleted", defaultValue = "0")
-    val isDeleted: Boolean = false
+    val isDeleted: Boolean = false,
+    @ColumnInfo(name = "color_key", defaultValue = "0")
+    val colorKey: Int = NoteColor.DEFAULT.key
 )
 
 @Dao
@@ -65,11 +79,11 @@ interface NoteDao {
     @Query(
         """
         UPDATE notes
-        SET title = :title, body = :body, updated_at = :updatedAt
+        SET title = :title, body = :body, updated_at = :updatedAt, color_key = :colorKey
         WHERE id = :id AND is_deleted = 0
         """
     )
-    suspend fun updateActiveContent(id: Long, title: String, body: String, updatedAt: Long): Int
+    suspend fun updateActiveContent(id: Long, title: String, body: String, updatedAt: Long, colorKey: Int): Int
 
     @Query("UPDATE notes SET is_pinned = :isPinned WHERE id = :id AND is_deleted = 0")
     suspend fun setPinned(id: Long, isPinned: Boolean): Int
@@ -92,7 +106,7 @@ interface NoteDao {
     suspend fun emptyRecycleBin(): Int
 }
 
-@Database(entities = [NoteEntity::class], version = 3, exportSchema = true)
+@Database(entities = [NoteEntity::class], version = 4, exportSchema = true)
 abstract class NotesDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
 }
@@ -113,13 +127,22 @@ val MIGRATION_2_3 = object : Migration(2, 3) {
     }
 }
 
+val MIGRATION_3_4 = object : Migration(3, 4) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.executeSQL(
+            "ALTER TABLE notes ADD COLUMN color_key INTEGER NOT NULL DEFAULT 0"
+        )
+    }
+}
+
 data class Note(
     val id: Long? = null,
     val title: String,
     val body: String,
     val updatedAt: Long,
     val createdAt: Long,
-    val isPinned: Boolean = false
+    val isPinned: Boolean = false,
+    val colorKey: Int = NoteColor.DEFAULT.key
 )
 
 class NoteUnavailableException(id: Long) : IllegalStateException("Note $id is no longer active")
@@ -180,13 +203,14 @@ class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
         }
 
         val existing = dao.getById(noteId) ?: throw NoteUnavailableException(noteId)
-        if (dao.updateActiveContent(noteId, note.title, note.body, note.updatedAt) == 0) {
+        if (dao.updateActiveContent(noteId, note.title, note.body, note.updatedAt, note.colorKey) == 0) {
             throw NoteUnavailableException(noteId)
         }
         existing.copy(
             title = note.title,
             body = note.body,
-            updatedAt = note.updatedAt
+            updatedAt = note.updatedAt,
+            colorKey = note.colorKey
         ).toNote()
     }
 
@@ -260,7 +284,8 @@ private fun NoteEntity.toNote() = Note(
     body = body,
     updatedAt = updatedAt,
     createdAt = createdAt,
-    isPinned = isPinned
+    isPinned = isPinned,
+    colorKey = colorKey
 )
 
 private fun Note.toEntity() = NoteEntity(
@@ -269,13 +294,14 @@ private fun Note.toEntity() = NoteEntity(
     body = body,
     updatedAt = updatedAt,
     createdAt = createdAt,
-    isPinned = isPinned
+    isPinned = isPinned,
+    colorKey = colorKey
 )
 
 class NotesApplication : android.app.Application() {
     val repository: NotesRepository by lazy {
         val database = Room.databaseBuilder<NotesDatabase>(applicationContext, "ayato-notes.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4)
             .setDriver(AndroidSQLiteDriver())
             .build()
         RoomNotesRepository(database.noteDao())
