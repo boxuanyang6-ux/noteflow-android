@@ -105,6 +105,9 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.text.KeyboardActions
@@ -142,6 +145,35 @@ internal fun noteSections(notes: List<Note>): List<NoteSection> = buildList {
     val others = notes.filterNot(Note::isPinned)
     if (pinned.isNotEmpty()) add(NoteSection("已置顶", pinned))
     if (others.isNotEmpty()) add(NoteSection("其他笔记", others))
+}
+
+internal fun searchMatchRanges(text: String, query: String): List<IntRange> {
+    val term = query.trim()
+    if (term.isEmpty()) return emptyList()
+
+    val matches = mutableListOf<IntRange>()
+    var searchFrom = 0
+    while (searchFrom <= text.length - term.length) {
+        val start = text.indexOf(term, startIndex = searchFrom, ignoreCase = true)
+        if (start < 0) break
+        matches += start until start + term.length
+        searchFrom = start + term.length
+    }
+    return matches
+}
+
+@Composable
+private fun highlightedSearchText(text: String, query: String): AnnotatedString {
+    val ranges = searchMatchRanges(text, query)
+    val highlightStyle = SpanStyle(
+        background = MaterialTheme.colorScheme.secondaryContainer,
+        color = MaterialTheme.colorScheme.onSecondaryContainer,
+        fontWeight = FontWeight.SemiBold
+    )
+    return buildAnnotatedString {
+        append(text)
+        ranges.forEach { range -> addStyle(highlightStyle, range.first, range.last + 1) }
+    }
 }
 
 internal fun filterNotesByColor(notes: List<Note>, colorKey: Int?): List<Note> =
@@ -314,7 +346,11 @@ internal fun fabExpandedForScroll(
 
 @Composable
 fun NotesRoot(repository: NotesRepository) {
-    val notesViewModel: NotesViewModel = viewModel(factory = NotesViewModelFactory(repository))
+    val context = LocalContext.current
+    val searchHistoryStore = remember(context) { SharedPreferencesSearchHistoryStore(context) }
+    val notesViewModel: NotesViewModel = viewModel(
+        factory = NotesViewModelFactory(repository, searchHistoryStore)
+    )
     var currentScreen by rememberSaveable { mutableStateOf(AppScreen.NOTES) }
     var selectedNoteId by rememberSaveable { mutableStateOf<Long?>(null) }
     var editorOrigin by rememberSaveable { mutableStateOf(AppScreen.NOTES) }
@@ -322,7 +358,6 @@ fun NotesRoot(repository: NotesRepository) {
     val searchListState = rememberLazyListState()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
-    val context = LocalContext.current
     val pinSnackbarController = remember(scope, snackbarHostState) {
         PinSnackbarController(scope, snackbarHostState)
     }
@@ -479,6 +514,7 @@ fun NotesRoot(repository: NotesRepository) {
                     onSetPinned = onSetPinnedFromList,
                     onBack = { currentScreen = AppScreen.NOTES },
                     onOpenNote = { id ->
+                        notesViewModel.recordSearch(notesViewModel.searchQuery.value)
                         editorOrigin = AppScreen.SEARCH
                         selectedNoteId = id
                         editorSession += 1
@@ -1159,7 +1195,8 @@ private fun LazyListScope.noteSectionItems(
     motionEnabled: Boolean,
     onOpenNote: (Long) -> Unit,
     onDeleteNote: (Note) -> Unit,
-    onSetPinned: (Note, Boolean) -> Unit
+    onSetPinned: (Note, Boolean) -> Unit,
+    searchQuery: String? = null
 ) {
     sections.forEach { section ->
         item(key = "section-${section.label}") {
@@ -1178,6 +1215,7 @@ private fun LazyListScope.noteSectionItems(
                 onDelete = { onDeleteNote(note) },
                 onSetPinned = { isPinned -> onSetPinned(note, isPinned) },
                 motionEnabled = motionEnabled,
+                searchQuery = searchQuery,
                 modifier = Modifier.animateItem(
                     placementSpec = if (motionEnabled) spring(stiffness = Spring.StiffnessMediumLow) else null
                 )
@@ -1193,6 +1231,7 @@ private fun NoteCard(
     onDelete: () -> Unit,
     onSetPinned: (Boolean) -> Unit,
     motionEnabled: Boolean,
+    searchQuery: String? = null,
     modifier: Modifier = Modifier
 ) {
     var menuExpanded by remember(note.id) { mutableStateOf(false) }
@@ -1214,7 +1253,7 @@ private fun NoteCard(
             Column(Modifier.weight(1f).padding(top = 4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
-                        text = note.title.ifBlank { "无标题笔记" },
+                        text = highlightedSearchText(note.title.ifBlank { "无标题笔记" }, searchQuery.orEmpty()),
                         modifier = Modifier.weight(1f),
                         style = MaterialTheme.typography.titleLarge,
                         fontWeight = FontWeight.Medium,
@@ -1256,7 +1295,7 @@ private fun NoteCard(
                 if (preview.isNotEmpty()) {
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = preview,
+                        text = highlightedSearchText(preview, searchQuery.orEmpty()),
                         style = MaterialTheme.typography.bodyLarge,
                         color = noteColorSecondaryForeground(note.colorKey),
                         maxLines = 2
@@ -1270,7 +1309,7 @@ private fun NoteCard(
                         },
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        items(note.tags, key = { it.id ?: it.name }) { tag -> TagPill(tag) }
+                        items(note.tags, key = { it.id ?: it.name }) { tag -> TagPill(tag, searchQuery) }
                     }
                 }
                 Spacer(Modifier.height(8.dp))
@@ -1314,9 +1353,9 @@ private fun NoteCard(
 }
 
 @Composable
-private fun TagPill(tag: Tag) {
+private fun TagPill(tag: Tag, searchQuery: String? = null) {
     Text(
-        text = tag.name,
+        text = highlightedSearchText(tag.name, searchQuery.orEmpty()),
         modifier = Modifier.background(tagColorContainer(tag.colorArgb), MaterialTheme.shapes.small)
             .padding(horizontal = 9.dp, vertical = 4.dp)
             .semantics { contentDescription = "标签：${tag.name}" },
@@ -1337,6 +1376,7 @@ private fun SearchScreen(
 ) {
     val query by viewModel.searchQuery.collectAsStateWithLifecycle()
     val results by viewModel.searchResults.collectAsStateWithLifecycle()
+    val searchHistory by viewModel.searchHistory.collectAsStateWithLifecycle()
     val focusManager = LocalFocusManager.current
     BackHandler(onBack = onBack)
 
@@ -1361,8 +1401,8 @@ private fun SearchScreen(
                 value = query,
                 onValueChange = viewModel::onSearchQueryChanged,
                 modifier = Modifier.fillMaxWidth().padding(top = 8.dp)
-                    .semantics { contentDescription = "搜索标题或正文" },
-                placeholder = { Text("搜索标题或内容") },
+                    .semantics { contentDescription = "搜索标题、正文或标签" },
+                placeholder = { Text("搜索标题、正文或标签") },
                 leadingIcon = { Icon(Icons.Default.Search, contentDescription = null) },
                 trailingIcon = if (query.isNotEmpty()) {
                     {
@@ -1372,15 +1412,52 @@ private fun SearchScreen(
                         ) { Icon(Icons.Default.Close, contentDescription = null) }
                     }
                 } else null,
-                singleLine = true
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = {
+                    viewModel.recordSearch(query)
+                    focusManager.clearFocus()
+                })
             )
 
             when {
-                query.isBlank() -> SearchHint(
-                    title = "搜索你的笔记",
-                    subtitle = "输入关键词，按标题或正文查找。",
-                    modifier = Modifier.weight(1f)
-                )
+                query.isBlank() -> {
+                    if (searchHistory.isEmpty()) {
+                        SearchHint(
+                            title = "搜索你的笔记",
+                            subtitle = "输入关键词，按标题、正文或标签查找。",
+                            modifier = Modifier.weight(1f)
+                        )
+                    } else {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().weight(1f).padding(top = 12.dp)
+                        ) {
+                            Row(verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    "最近搜索",
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.titleMedium
+                                )
+                                TextButton(onClick = viewModel::clearSearchHistory) { Text("清除") }
+                            }
+                            LazyColumn(
+                                modifier = Modifier.fillMaxWidth().weight(1f),
+                                contentPadding = PaddingValues(bottom = 16.dp)
+                            ) {
+                                items(searchHistory, key = { it }) { recentQuery ->
+                                    RecentSearchRow(
+                                        query = recentQuery,
+                                        onSelect = {
+                                            viewModel.useRecentSearch(recentQuery)
+                                            focusManager.clearFocus()
+                                        },
+                                        onRemove = { viewModel.removeRecentSearch(recentQuery) }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
                 results.isEmpty() -> Column(
                     modifier = Modifier.fillMaxWidth().weight(1f).padding(horizontal = 20.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -1392,22 +1469,50 @@ private fun SearchScreen(
                     Spacer(Modifier.height(12.dp))
                     TextButton(onClick = viewModel::clearSearch) { Text("清除搜索") }
                 }
-                else -> LazyColumn(
-                    state = listState,
-                    modifier = Modifier.fillMaxWidth().weight(1f),
-                    contentPadding = PaddingValues(top = 16.dp, bottom = 24.dp),
-                    verticalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    noteSectionItems(
-                        sections = noteSections(results),
-                        motionEnabled = motionEnabled,
-                        onOpenNote = onOpenNote,
-                        onDeleteNote = onDeleteNote,
-                        onSetPinned = onSetPinned
+                else -> Column(modifier = Modifier.fillMaxWidth().weight(1f)) {
+                    Text(
+                        "${results.size} 条结果 · 置顶优先，最近更新在前",
+                        modifier = Modifier.fillMaxWidth().padding(start = 4.dp, top = 12.dp),
+                        style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.fillMaxWidth().weight(1f),
+                        contentPadding = PaddingValues(top = 12.dp, bottom = 24.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        noteSectionItems(
+                            sections = noteSections(results),
+                            motionEnabled = motionEnabled,
+                            onOpenNote = onOpenNote,
+                            onDeleteNote = onDeleteNote,
+                            onSetPinned = onSetPinned,
+                            searchQuery = query
+                        )
+                    }
                 }
             }
         }
+    }
+}
+
+@Composable
+private fun RecentSearchRow(query: String, onSelect: () -> Unit, onRemove: () -> Unit) {
+    Row(
+        modifier = Modifier.fillMaxWidth()
+            .clickable(role = Role.Button, onClick = onSelect)
+            .padding(start = 4.dp, end = 0.dp, top = 4.dp, bottom = 4.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(Icons.Default.Search, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Spacer(Modifier.width(12.dp))
+        Text(query, modifier = Modifier.weight(1f), maxLines = 1)
+        IconButton(
+            onClick = onRemove,
+            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                .semantics { contentDescription = "删除最近搜索 $query" }
+        ) { Icon(Icons.Default.Close, contentDescription = null) }
     }
 }
 

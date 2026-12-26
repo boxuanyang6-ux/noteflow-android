@@ -156,6 +156,36 @@ class EditorViewModelTest {
     }
 
     @Test
+    fun recentSearchesLoadDeduplicateMoveToFrontAndCanBeRemovedOrCleared() = runTest(dispatcher) {
+        val historyStore = FakeSearchHistoryStore(listOf("  Work  ", "work", "", "Ideas"))
+        val notesViewModel = NotesViewModel(repository, historyStore)
+
+        assertEquals(listOf("Work", "Ideas"), notesViewModel.searchHistory.value)
+        notesViewModel.useRecentSearch("Ideas")
+        runCurrent()
+        assertEquals("Ideas", notesViewModel.searchQuery.value)
+        assertEquals("Ideas", notesViewModel.searchHistory.value.first())
+
+        notesViewModel.recordSearch("  Today  ")
+        notesViewModel.recordSearch("WORK")
+        assertEquals(listOf("WORK", "Today", "Ideas"), notesViewModel.searchHistory.value)
+        assertEquals(notesViewModel.searchHistory.value, historyStore.savedQueries)
+
+        notesViewModel.removeRecentSearch("today")
+        assertEquals(listOf("WORK", "Ideas"), notesViewModel.searchHistory.value)
+        notesViewModel.clearSearchHistory()
+        assertTrue(notesViewModel.searchHistory.value.isEmpty())
+        assertTrue(historyStore.savedQueries.isEmpty())
+    }
+
+    @Test
+    fun searchHighlightRangesFindEveryCaseInsensitiveMatch() {
+        assertEquals(listOf(0..5, 11..16), searchMatchRanges("Needle and NEEDLE", "needle"))
+        assertTrue(searchMatchRanges("Nothing here", "").isEmpty())
+        assertTrue(searchMatchRanges("Short", "much longer").isEmpty())
+    }
+
+    @Test
     fun flushPersistsPendingEditImmediately() = runTest(dispatcher) {
         val viewModel = newEditor()
         viewModel.onTitleChanged("On the way out")
@@ -601,5 +631,18 @@ class EditorViewModelTest {
 
         private fun nextPinRevision(id: Long): Long =
             ((pinRevisions[id] ?: 0L) + 1L).also { pinRevisions[id] = it }
+    }
+
+    private class FakeSearchHistoryStore(initial: List<String> = emptyList()) : SearchHistoryStore {
+        private var storedQueries = initial
+        var savedQueries: List<String> = initial
+            private set
+
+        override fun load(): List<String> = storedQueries
+
+        override fun save(queries: List<String>) {
+            storedQueries = queries
+            savedQueries = queries
+        }
     }
 }

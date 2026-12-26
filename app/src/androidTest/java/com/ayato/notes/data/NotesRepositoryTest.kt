@@ -70,6 +70,28 @@ class NotesRepositoryTest {
     }
 
     @Test
+    fun searchResultsSortPinnedFirstThenNewestThenByDescendingId() = runBlocking {
+        val tiedFirst = repository.upsert(
+            Note(title = "Tie first", body = "sort", updatedAt = 200, createdAt = 1)
+        )
+        val tiedSecond = repository.upsert(
+            Note(title = "Tie second", body = "sort", updatedAt = 200, createdAt = 2)
+        )
+        val older = repository.upsert(
+            Note(title = "Older", body = "sort", updatedAt = 100, createdAt = 3)
+        )
+        val pinnedOlder = repository.upsert(
+            Note(title = "Pinned older", body = "sort", updatedAt = 50, createdAt = 4)
+        )
+        assertTrue(repository.setPinned(requireNotNull(pinnedOlder.id), true))
+
+        assertEquals(
+            listOf(pinnedOlder.id, tiedSecond.id, tiedFirst.id, older.id),
+            repository.search("sort").first().map(Note::id)
+        )
+    }
+
+    @Test
     fun noteColorPersistsAcrossInsertUpdateAndRead() = runBlocking {
         val inserted = repository.upsert(
             Note(

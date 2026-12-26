@@ -29,8 +29,12 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.util.Locale
 
-class NotesViewModel(private val repository: NotesRepository) : ViewModel() {
+class NotesViewModel(
+    private val repository: NotesRepository,
+    private val searchHistoryStore: SearchHistoryStore = EmptySearchHistoryStore
+) : ViewModel() {
     val notes: StateFlow<List<Note>> = repository.observeAll()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val deletedNotes: StateFlow<List<Note>> = repository.observeDeleted()
@@ -42,6 +46,14 @@ class NotesViewModel(private val repository: NotesRepository) : ViewModel() {
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()
     private val _searchResults = MutableStateFlow<List<Note>>(emptyList())
     val searchResults: StateFlow<List<Note>> = _searchResults.asStateFlow()
+    private val _searchHistory = MutableStateFlow(
+        searchHistoryStore.load()
+            .map { it.trim() }
+            .filter(String::isNotEmpty)
+            .distinctBy { it.lowercase(Locale.ROOT) }
+            .take(MAX_SEARCH_HISTORY_ITEMS)
+    )
+    val searchHistory: StateFlow<List<String>> = _searchHistory.asStateFlow()
     private var searchJob: Job? = null
     private val pinMutex = Mutex()
 
@@ -60,6 +72,33 @@ class NotesViewModel(private val repository: NotesRepository) : ViewModel() {
     }
 
     fun clearSearch() = onSearchQueryChanged("")
+
+    fun recordSearch(query: String) {
+        val normalized = query.trim()
+        if (normalized.isEmpty()) return
+
+        val updated = (listOf(normalized) + _searchHistory.value.filterNot {
+            it.equals(normalized, ignoreCase = true)
+        }).take(MAX_SEARCH_HISTORY_ITEMS)
+        _searchHistory.value = updated
+        searchHistoryStore.save(updated)
+    }
+
+    fun useRecentSearch(query: String) {
+        onSearchQueryChanged(query)
+        recordSearch(query)
+    }
+
+    fun removeRecentSearch(query: String) {
+        val updated = _searchHistory.value.filterNot { it.equals(query, ignoreCase = true) }
+        _searchHistory.value = updated
+        searchHistoryStore.save(updated)
+    }
+
+    fun clearSearchHistory() {
+        _searchHistory.value = emptyList()
+        searchHistoryStore.save(emptyList())
+    }
 
     suspend fun setPinned(note: Note, isPinned: Boolean): Boolean {
         val id = checkNotNull(note.id) { "Cannot pin a note without a persisted ID" }
@@ -376,11 +415,14 @@ class EditorViewModel(
     }
 }
 
-class NotesViewModelFactory(private val repository: NotesRepository) : ViewModelProvider.Factory {
+class NotesViewModelFactory(
+    private val repository: NotesRepository,
+    private val searchHistoryStore: SearchHistoryStore = EmptySearchHistoryStore
+) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
         if (!modelClass.isAssignableFrom(NotesViewModel::class.java)) error("Unknown ViewModel: ${modelClass.name}")
-        return NotesViewModel(repository) as T
+        return NotesViewModel(repository, searchHistoryStore) as T
     }
 }
 
