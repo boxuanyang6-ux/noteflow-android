@@ -42,6 +42,8 @@ Windows 可运行 `gradlew.bat clean assembleDebug testDebugUnitTest compileDebu
 
 ## 测试与发布说明
 
+阶段五当前环境的自动化验收为 148 项 JVM 测试全过（含 12 项 Room/ZIP 实际往返）、Lint 与 AndroidTest Kotlin 源码编译通过，Debug 与未签名 Release 均已构建。设备安装/实机测试和正式 Release 签名尚未完成，因此不代表项目全面验收或正式发布；细节见[阶段五最终验收记录](FINAL_ACCEPTANCE.md)。
+
 PRD 3.11 关系图批次 clean Debug 构建成功；120 项 JVM 测试通过（0 失败、0 错误、0 跳过），AndroidTest Kotlin 源码编译成功。图数据测试覆盖孤立节点、环与自链接、节点/边端点一致、来源被永久删除时忽略关系、回收站/恢复状态及永久删除目标的缺失节点；导航测试覆盖从编辑器返回关系图。Canvas 按视口裁剪链接并只创建可见节点控件，图数据在后台构建且仅由关系图订阅。手势、TalkBack 和大图性能未在设备/模拟器实测；当前环境的 adb 与 ARM64 主机架构不兼容。
 
 PRD 3.11 独立 Debug APK：包名 `com.ayato.notes`、versionName `0.1.0`、versionCode `1`，大小 23,015,111 bytes；APK ZIP 完整性与 Android Debug v2 签名已核验，SHA-256：`f26850817dbd285abc03eeefde5e8c92e2f659aed92e308c41468f953c6290b3`。构建与验证记录见 `deliverables/noteflow-graph-verification-20261227.log`。
