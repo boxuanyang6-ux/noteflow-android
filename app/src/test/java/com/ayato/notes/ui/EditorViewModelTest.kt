@@ -4,6 +4,8 @@ import androidx.lifecycle.SavedStateHandle
 import com.ayato.notes.data.Note
 import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.NoteUnavailableException
+import com.ayato.notes.data.NotesBackupImportSummary
+import com.ayato.notes.data.NotesBackupSnapshot
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
 import com.ayato.notes.data.Tag
@@ -751,6 +753,11 @@ class EditorViewModelTest {
             deleted.mapNotNull(Note::id).forEach(::nextPinRevision)
             return deleted.size
         }
+
+        override suspend fun createBackupSnapshot(): NotesBackupSnapshot = NotesBackupSnapshot(emptyList(), emptyList())
+
+        override suspend fun importBackup(snapshot: NotesBackupSnapshot): NotesBackupImportSummary =
+            NotesBackupImportSummary(0, 0, 0, 0, 0, 0)
 
         private val pinRevisions = mutableMapOf<Long, Long>()
 

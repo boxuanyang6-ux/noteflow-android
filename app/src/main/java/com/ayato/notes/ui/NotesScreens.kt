@@ -148,6 +148,9 @@ import com.ayato.notes.transfer.NoteFileTransfer
 import com.ayato.notes.transfer.NoteImportResult
 import com.ayato.notes.transfer.NoteTransferDocument
 import com.ayato.notes.transfer.NoteTransferException
+import com.ayato.notes.transfer.NoteBackupTransfer
+import com.ayato.notes.transfer.NoteBackupTransferException
+import com.ayato.notes.transfer.backupRestoreMessage
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.collect
@@ -454,6 +457,44 @@ fun NotesRoot(
         }
     }
 
+    val backupExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(NoteBackupTransfer.MIME_TYPE)
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                try {
+                    NoteBackupTransfer.exportBackup(context, uri, repository)
+                    snackbarHostState.showSnackbar("ZIP 备份已保存；当前版本不含附件。")
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    snackbarHostState.showSnackbar(
+                        (error as? NoteBackupTransferException)?.userMessage ?: "ZIP 备份失败，请检查保存位置后重试。"
+                    )
+                }
+            }
+        }
+    }
+
+    val backupImportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                try {
+                    val result = NoteBackupTransfer.importBackup(context, uri, repository)
+                    snackbarHostState.showSnackbar(backupRestoreMessage(result))
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    snackbarHostState.showSnackbar(
+                        (error as? NoteBackupTransferException)?.userMessage ?: "ZIP 恢复失败，请检查所选文件后重试。"
+                    )
+                }
+            }
+        }
+    }
+
     fun launchExport(format: NoteFileFormat, document: NoteTransferDocument) {
         pendingExport = document
         val fileName = NoteFileTransfer.suggestedFileName(document.title, format)
@@ -620,7 +661,13 @@ fun NotesRoot(
                 AppScreen.NOTES -> NotesListScreen(
                     viewModel = notesViewModel,
                     motionEnabled = motionEnabled,
-                    onImport = { importLauncher.launch(NoteFileFormat.supportedMimeTypes) },
+                    onImportSingle = { importLauncher.launch(NoteFileFormat.supportedMimeTypes) },
+                    onExportBackup = { backupExportLauncher.launch("noteflow-backup.zip") },
+                    onRestoreBackup = {
+                        backupImportLauncher.launch(
+                            arrayOf(NoteBackupTransfer.MIME_TYPE, "application/x-zip-compressed", "application/octet-stream")
+                        )
+                    },
                     onSearch = { currentScreen = AppScreen.SEARCH },
                     onOpenTrash = { currentScreen = AppScreen.RECYCLE_BIN },
                     onManageTags = { currentScreen = AppScreen.TAG_MANAGER },
@@ -717,7 +764,9 @@ fun NotesRoot(
 private fun NotesListScreen(
     viewModel: NotesViewModel,
     motionEnabled: Boolean,
-    onImport: () -> Unit,
+    onImportSingle: () -> Unit,
+    onExportBackup: () -> Unit,
+    onRestoreBackup: () -> Unit,
     onSearch: () -> Unit,
     onOpenTrash: () -> Unit,
     onManageTags: () -> Unit,
@@ -728,6 +777,7 @@ private fun NotesListScreen(
 ) {
     val notes by viewModel.notes.collectAsStateWithLifecycle()
     val tags by viewModel.tags.collectAsStateWithLifecycle()
+    var dataMenuExpanded by remember { mutableStateOf(false) }
     var selectedColorKey by rememberSaveable { mutableStateOf<Int?>(null) }
     var selectedCustomColorArgb by rememberSaveable { mutableStateOf<Long?>(null) }
     var selectedTagId by rememberSaveable { mutableStateOf<Long?>(null) }
@@ -768,10 +818,31 @@ private fun NotesListScreen(
                 TopAppBar(
                     title = { Text("笔记", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) },
                     actions = {
-                        TextButton(
-                            onClick = onImport,
-                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
-                        ) { Text("导入") }
+                        Box {
+                            TextButton(
+                                onClick = { dataMenuExpanded = true },
+                                modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                    .semantics { contentDescription = "导入与 ZIP 备份" }
+                            ) { Text("数据") }
+                            DropdownMenu(
+                                expanded = dataMenuExpanded,
+                                onDismissRequest = { dataMenuExpanded = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = { Text("导入单篇笔记") },
+                                    onClick = { dataMenuExpanded = false; onImportSingle() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("恢复 ZIP 备份") },
+                                    onClick = { dataMenuExpanded = false; onRestoreBackup() }
+                                )
+                                HorizontalDivider()
+                                DropdownMenuItem(
+                                    text = { Text("导出 ZIP 备份") },
+                                    onClick = { dataMenuExpanded = false; onExportBackup() }
+                                )
+                            }
+                        }
                         IconButton(
                             onClick = onOpenTrash,
                             modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)

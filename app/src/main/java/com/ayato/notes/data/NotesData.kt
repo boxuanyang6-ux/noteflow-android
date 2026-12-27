@@ -163,6 +163,15 @@ interface NoteDao {
     )
     fun observeTagAssignments(): Flow<List<NoteTagAssignment>>
 
+    @Query("SELECT * FROM notes ORDER BY id")
+    suspend fun getAllNotesForBackup(): List<NoteEntity>
+
+    @Query("SELECT * FROM tags ORDER BY id")
+    suspend fun getAllTagsForBackup(): List<TagEntity>
+
+    @Query("SELECT * FROM note_tags ORDER BY note_id, tag_id")
+    suspend fun getAllNoteTagsForBackup(): List<NoteTagCrossRef>
+
     @Query("DELETE FROM note_tags WHERE note_id = :noteId")
     suspend fun clearNoteTags(noteId: Long)
 
@@ -177,8 +186,131 @@ interface NoteDao {
         }
     }
 
+    @Transaction
+    suspend fun createBackupSnapshot(): NotesBackupSnapshot {
+        val tagRows = getAllTagsForBackup()
+        val tagIdsByNote = getAllNoteTagsForBackup().groupBy(NoteTagCrossRef::noteId)
+        val notes = getAllNotesForBackup().map { row ->
+            NotesBackupNote(
+                id = row.id,
+                title = row.title,
+                body = row.body,
+                createdAt = row.createdAt,
+                updatedAt = row.updatedAt,
+                isPinned = row.isPinned,
+                isDeleted = row.isDeleted,
+                colorKey = row.colorKey,
+                customColorArgb = row.customColorArgb,
+                tagIds = tagIdsByNote[row.id].orEmpty().map(NoteTagCrossRef::tagId)
+            )
+        }
+        return NotesBackupSnapshot(
+            notes = notes,
+            tags = tagRows.map { tag -> NotesBackupTag(tag.id, tag.name, tag.colorArgb) }
+        )
+    }
+
+    @Transaction
+    suspend fun importBackup(snapshot: NotesBackupSnapshot): NotesBackupImportSummary {
+        val tagIdMap = linkedMapOf<Long, Long>()
+        var importedTags = 0
+        var reusedTags = 0
+        var renamedTags = 0
+
+        suspend fun uniqueImportedTagName(original: String): String {
+            var suffixIndex = 1
+            while (true) {
+                val suffix = if (suffixIndex == 1) " (导入)" else " (导入 $suffixIndex)"
+                val candidate = original.take((40 - suffix.length).coerceAtLeast(1)) + suffix
+                if (findTagByName(candidate) == null) return candidate
+                suffixIndex++
+            }
+        }
+
+        snapshot.tags.sortedBy(NotesBackupTag::id).forEach { sourceTag ->
+            val localById = getTagById(sourceTag.id)
+            if (
+                localById != null &&
+                localById.name.equals(sourceTag.name, ignoreCase = true) &&
+                localById.colorArgb == sourceTag.colorArgb
+            ) {
+                tagIdMap[sourceTag.id] = localById.id
+                reusedTags++
+                return@forEach
+            }
+
+            val localByName = findTagByName(sourceTag.name)
+            if (localByName != null && localByName.colorArgb == sourceTag.colorArgb) {
+                tagIdMap[sourceTag.id] = localByName.id
+                reusedTags++
+                return@forEach
+            }
+
+            val targetName = if (localByName == null) sourceTag.name else uniqueImportedTagName(sourceTag.name)
+            val targetId = insertTag(
+                TagEntity(
+                    id = if (localById == null) sourceTag.id else 0,
+                    name = targetName,
+                    colorArgb = sourceTag.colorArgb
+                )
+            )
+            tagIdMap[sourceTag.id] = targetId
+            importedTags++
+            if (targetName != sourceTag.name) renamedTags++
+        }
+
+        val existingContent = getAllNotesForBackup().mapTo(mutableSetOf()) { localNote ->
+            noteContentKey(localNote.title, localNote.body)
+        }
+        var importedNotes = 0
+        var duplicateNotesSkipped = 0
+        var reassignedNoteIds = 0
+
+        snapshot.notes.sortedBy(NotesBackupNote::id).forEach { sourceNote ->
+            if (noteContentKey(sourceNote.title, sourceNote.body) in existingContent) {
+                duplicateNotesSkipped++
+                return@forEach
+            }
+
+            val idConflict = getAnyNoteById(sourceNote.id) != null
+            val insertedId = insert(
+                NoteEntity(
+                    id = if (idConflict) 0 else sourceNote.id,
+                    title = sourceNote.title,
+                    body = sourceNote.body,
+                    createdAt = sourceNote.createdAt,
+                    updatedAt = sourceNote.updatedAt,
+                    isPinned = sourceNote.isPinned,
+                    isDeleted = sourceNote.isDeleted,
+                    colorKey = sourceNote.colorKey,
+                    customColorArgb = sourceNote.customColorArgb
+                )
+            )
+            if (idConflict) reassignedNoteIds++
+            val mappedTagIds = sourceNote.tagIds.map { sourceTagId ->
+                checkNotNull(tagIdMap[sourceTagId]) { "备份引用了不存在的标签 $sourceTagId" }
+            }
+            if (mappedTagIds.isNotEmpty()) {
+                insertNoteTags(mappedTagIds.distinct().map { tagId -> NoteTagCrossRef(insertedId, tagId) })
+            }
+            importedNotes++
+        }
+
+        return NotesBackupImportSummary(
+            importedNotes = importedNotes,
+            duplicateNotesSkipped = duplicateNotesSkipped,
+            reassignedNoteIds = reassignedNoteIds,
+            importedTags = importedTags,
+            reusedTags = reusedTags,
+            renamedTags = renamedTags
+        )
+    }
+
     @Query("SELECT * FROM notes WHERE id = :id AND is_deleted = 0 LIMIT 1")
     suspend fun getById(id: Long): NoteEntity?
+
+    @Query("SELECT * FROM notes WHERE id = :id LIMIT 1")
+    suspend fun getAnyNoteById(id: Long): NoteEntity?
 
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insert(note: NoteEntity): Long
@@ -331,6 +463,8 @@ interface NotesRepository {
     suspend fun restoreDeleted(id: Long): Boolean
     suspend fun permanentlyDelete(id: Long): Boolean
     suspend fun emptyRecycleBin(): Int
+    suspend fun createBackupSnapshot(): NotesBackupSnapshot
+    suspend fun importBackup(snapshot: NotesBackupSnapshot): NotesBackupImportSummary
 }
 
 class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
@@ -367,6 +501,17 @@ class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
 
     override suspend fun getById(id: Long): Note? =
         dao.getById(id)?.toNote(dao.getTagsForNote(id).map(TagEntity::toTag))
+
+    override suspend fun createBackupSnapshot(): NotesBackupSnapshot = dao.createBackupSnapshot()
+
+    override suspend fun importBackup(snapshot: NotesBackupSnapshot): NotesBackupImportSummary = pinMutex.withLock {
+        val priorIds = dao.getAllNotesForBackup().mapTo(mutableSetOf(), NoteEntity::id)
+        val result = dao.importBackup(snapshot)
+        dao.getAllNotesForBackup().asSequence()
+            .filterNot { it.id in priorIds }
+            .forEach { nextPinRevision(it.id) }
+        result
+    }
 
     override suspend fun upsert(note: Note): Note = pinMutex.withLock {
         require(note.customColorArgb == null || isOpaqueArgb(note.customColorArgb)) { "无效的笔记颜色" }

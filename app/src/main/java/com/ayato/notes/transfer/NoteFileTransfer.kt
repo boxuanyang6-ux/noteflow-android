@@ -6,6 +6,7 @@ import android.net.Uri
 import android.provider.OpenableColumns
 import com.ayato.notes.data.Note
 import com.ayato.notes.data.NotesRepository
+import com.ayato.notes.data.hasSameNoteContent
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.first
@@ -129,8 +130,7 @@ internal object NoteFileTransfer {
     }
 
     fun isDuplicate(first: NoteTransferDocument, second: NoteTransferDocument): Boolean =
-        normalizeTitle(first.title) == normalizeTitle(second.title) &&
-            normalizeBody(first.body) == normalizeBody(second.body)
+        hasSameNoteContent(first.title, first.body, second.title, second.body)
 
     suspend fun importDocument(
         context: Context,
@@ -315,10 +315,6 @@ internal object NoteFileTransfer {
     } catch (_: Exception) {
         uri.lastPathSegment
     }
-
-    private fun normalizeTitle(value: String): String = value.trim()
-
-    private fun normalizeBody(value: String): String = normalizeLineEndings(value).trimEnd()
 
     private fun normalizeLineEndings(value: String): String =
         value.replace("\r\n", "\n").replace('\r', '\n')

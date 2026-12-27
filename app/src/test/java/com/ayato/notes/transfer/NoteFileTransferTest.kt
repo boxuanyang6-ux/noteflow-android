@@ -2,6 +2,8 @@ package com.ayato.notes.transfer
 
 import com.ayato.notes.data.Note
 import com.ayato.notes.data.NotesRepository
+import com.ayato.notes.data.NotesBackupImportSummary
+import com.ayato.notes.data.NotesBackupSnapshot
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
 import com.ayato.notes.data.Tag
@@ -194,5 +196,8 @@ class NoteFileTransferTest {
         override suspend fun restoreDeleted(id: Long): Boolean = false
         override suspend fun permanentlyDelete(id: Long): Boolean = false
         override suspend fun emptyRecycleBin(): Int = 0
+        override suspend fun createBackupSnapshot(): NotesBackupSnapshot = NotesBackupSnapshot(emptyList(), emptyList())
+        override suspend fun importBackup(snapshot: NotesBackupSnapshot): NotesBackupImportSummary =
+            NotesBackupImportSummary(0, 0, 0, 0, 0, 0)
     }
 }
