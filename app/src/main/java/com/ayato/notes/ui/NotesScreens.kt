@@ -64,6 +64,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.CenterAlignedTopAppBar
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -1664,6 +1665,7 @@ private fun EditorScreen(
             }
         } else {
             val focusManager = LocalFocusManager.current
+            val checklistEntries = remember(state.body) { ChecklistText.entries(state.body) }
             Column(
                 modifier = Modifier.fillMaxSize()
                     .padding(innerPadding)
@@ -1744,6 +1746,52 @@ private fun EditorScreen(
                 }
                 Spacer(Modifier.height(8.dp))
                 HorizontalDivider(color = noteColorSecondaryForeground(state.colorKey, state.customColorArgb).copy(alpha = 0.45f))
+                Spacer(Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        "任务清单",
+                        modifier = Modifier.weight(1f),
+                        style = MaterialTheme.typography.titleSmall,
+                        color = noteColorForeground(state.colorKey, state.customColorArgb)
+                    )
+                    FilledTonalButton(
+                        onClick = viewModel::onChecklistItemInserted,
+                        enabled = !state.isLoading
+                    ) {
+                        Icon(Icons.Default.Add, contentDescription = null)
+                        Spacer(Modifier.width(6.dp))
+                        Text("添加清单项")
+                    }
+                }
+                if (checklistEntries.isNotEmpty()) {
+                    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                        checklistEntries.forEach { entry ->
+                            val label = entry.text.ifBlank { "新任务" }
+                            Row(
+                                modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Checkbox(
+                                    checked = entry.checked,
+                                    onCheckedChange = { viewModel.onChecklistItemToggled(entry.lineIndex) },
+                                    enabled = !state.isLoading,
+                                    modifier = Modifier.semantics {
+                                        contentDescription = "${if (entry.checked) "取消完成" else "完成"}任务：$label"
+                                    }
+                                )
+                                Text(
+                                    label,
+                                    modifier = Modifier.weight(1f),
+                                    style = MaterialTheme.typography.bodyMedium,
+                                    color = noteColorForeground(state.colorKey, state.customColorArgb)
+                                )
+                            }
+                        }
+                    }
+                }
                 Spacer(Modifier.height(8.dp))
                 TextField(
                     value = state.body,

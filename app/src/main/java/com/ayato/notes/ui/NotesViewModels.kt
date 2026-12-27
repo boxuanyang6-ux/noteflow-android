@@ -256,6 +256,20 @@ class EditorViewModel(
         scheduleSave()
     }
 
+    fun onChecklistItemInserted() {
+        val current = _uiState.value
+        if (current.isLoading || current.loadFailed) return
+        onBodyChanged(ChecklistText.appendItem(current.body))
+    }
+
+    fun onChecklistItemToggled(lineIndex: Int) {
+        val current = _uiState.value
+        if (current.isLoading || current.loadFailed) return
+        ChecklistText.toggleLine(current.body, lineIndex)
+            ?.takeIf { it != current.body }
+            ?.let(::onBodyChanged)
+    }
+
     fun onColorChanged(colorKey: Int) {
         if (_uiState.value.isLoading || _uiState.value.loadFailed) return
         if (NoteColor.fromKey(colorKey).key != colorKey) return

@@ -7,7 +7,7 @@ NoteFlow 是一款离线优先的原生 Android 纯文本笔记应用，使用 K
 ## 功能
 
 - 按最近修改时间排序的笔记列表，支持创建、编辑与标题/正文/标签搜索。
-- 使用 Room 在设备本地保存笔记；编辑内容和颜色自动保存，并在离开页面时立即写入。
+- 使用 Room 在设备本地保存笔记；编辑内容、颜色和任务清单状态自动保存，并在离开页面时立即写入。
 - 新建笔记首次输入时创建；默认色的未修改空白草稿不会保存，显式选择预设或自定义颜色的空白笔记会保留。
 - 支持保存状态提示、失败重试、删除撤销，以及搜索结果与编辑页面间的 query、结果和滚动位置保留。
 - 普通删除会将笔记移入回收站，普通列表和搜索不再显示；可以恢复，或经应用内确认后永久删除；回收站不会自动清空。
@@ -15,6 +15,7 @@ NoteFlow 是一款离线优先的原生 Android 纯文本笔记应用，使用 K
 - 可从列表、搜索结果或编辑页置顶/取消置顶；最新操作替换旧 Snackbar，变更可撤销，旧撤销不会覆盖新状态，同目标 no-op 不报失败，也不改变修改时间。
 - 主列表和搜索结果按“已置顶 / 其他笔记”分组（仅显示非空组）；置顶卡片显示 pin 图标和“已置顶”文字。
 - 笔记支持默认、主色、辅色、强调色和暖色五种预设，也可输入 6 位 HEX 自定义色；颜色写入不透明 ARGB 并按预设色或自定义色筛选。编辑器预览、列表卡片和回收站保持一致，浅/深主题使用轻量色调和主题前景文字以维持可读性。
+- 编辑器可插入、勾选和取消勾选 Markdown 任务项（`- [ ]` / `- [x]`）；清单由笔记正文单独承载，沿用本地自动保存，不创建重复任务表。
 - 支持标签的创建、改名、删除与自定义 HEX 颜色；每条笔记可关联多个标签，可按标签筛选，并在列表和编辑器中查看关联标签。删除标签只移除标签及关联，不删除笔记。
 - 搜索结果会高亮标题、正文和标签中的关键词；搜索页保留最近 8 条本地查询，可移除单条或清空；结果按置顶优先、更新时间倒序、ID 倒序稳定排列，并明确显示排序规则与无结果提示。
 - 置顶重排与标记状态变化有轻量动效；系统减少动画时直接到达同一最终状态。列表滚动时 FAB 会收窄/展开；支持动态色、浅/深主题、TalkBack 和系统字体缩放。
@@ -31,14 +32,14 @@ Windows 可运行 `gradlew.bat clean assembleDebug testDebugUnitTest compileDebu
 
 ## 测试与发布说明
 
-自定义颜色批次 clean Debug 构建成功；51 项 JVM 单元测试通过（0 失败、0 错误、0 跳过），AndroidTest Kotlin 源码编译成功。Room v5→v6 通过非破坏迁移新增可空 `custom_color_argb`，迁移测试覆盖旧笔记和预设色保留；Repository 测试覆盖 ARGB 写入/读取与拒绝透明值。AndroidTest 未在设备或模拟器执行；当前 ARM64 构建环境中的 adb 是 x86-64 版本，无法启动 instrumentation 测试。
+清单批次 clean Debug 构建成功；56 项 JVM 单元测试通过（0 失败、0 错误、0 跳过），AndroidTest Kotlin 源码编译成功。清单测试覆盖 Markdown 项解析/切换、编辑器正文自动保存及重载后状态保留。本批不新增数据库表或迁移；清单只写入现有正文。AndroidTest 未在设备或模拟器执行；当前 ARM64 构建环境中的 adb 是 x86-64 版本，无法启动 instrumentation 测试。
 
 README 的 Releases 链接指向 `boxuanyang6-ux/noteflow-android`，该新仓库当前尚无 Release；旧 `boxuanyang6-ux/noteflow` 仓库与既有 Release 保持不变。本地 Debug APK 不是面向生产分发的签名版本，设备级交互、无障碍和系统栏行为仍待真机或模拟器验证。
 
-本次自定义颜色批次 Debug APK（包名 `com.ayato.notes`、versionName `0.1.0`、versionCode `1`；APK ZIP 完整性和 Android Debug 签名已核验）SHA-256：
+本次清单批次 Debug APK（包名 `com.ayato.notes`、versionName `0.1.0`、versionCode `1`；APK ZIP 完整性和 Android Debug 签名已核验）SHA-256：
 
 ```text
-d55fa565c7fa09fda9e5d9e5f18cc1e40bc9fca716e609fd5a6f00687b8e1fc1
+32adfb047f869cdf6ff8de09b10ab7e8842c499b2fa32fe40816912fffb0a292
 ```
 
 ## 技术栈

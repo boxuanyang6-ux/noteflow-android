@@ -67,6 +67,45 @@ class EditorViewModelTest {
     }
 
     @Test
+    fun insertingChecklistItemUsesTheExistingBodyAndAutosaves() = runTest(dispatcher) {
+        val editor = newEditor()
+
+        editor.onChecklistItemInserted()
+        advanceTimeBy(400)
+        runCurrent()
+
+        assertEquals("- [ ] ", editor.uiState.value.body)
+        assertEquals("- [ ] ", repository.notes.value.single().body)
+        assertEquals(SaveStatus.SAVED, editor.uiState.value.saveStatus)
+    }
+
+    @Test
+    fun checkingChecklistItemWritesBodyAndSurvivesEditorReload() = runTest(dispatcher) {
+        val original = Note(
+            id = 46L,
+            title = "Checklist",
+            body = "Today\n- [ ] Review changes\n- [x] Reply",
+            updatedAt = 10L,
+            createdAt = 5L
+        )
+        repository.notes.value = listOf(original)
+        val editor = newEditor(initialNoteId = 46L)
+        advanceUntilIdle()
+
+        editor.onChecklistItemToggled(lineIndex = 1)
+        assertEquals("Today\n- [x] Review changes\n- [x] Reply", editor.uiState.value.body)
+        advanceTimeBy(400)
+        runCurrent()
+        assertEquals(editor.uiState.value.body, repository.notes.value.single().body)
+        assertEquals(SaveStatus.SAVED, editor.uiState.value.saveStatus)
+
+        val reloadedEditor = newEditor(initialNoteId = 46L)
+        advanceUntilIdle()
+        assertEquals("Today\n- [x] Review changes\n- [x] Reply", reloadedEditor.uiState.value.body)
+        assertEquals(listOf(true, true), ChecklistText.entries(reloadedEditor.uiState.value.body).map { it.checked })
+    }
+
+    @Test
     fun colorChangeIsDebouncedAndSavedToAnExistingNote() = runTest(dispatcher) {
         val original = Note(id = 44L, title = "Color", body = "Body", updatedAt = 10L, createdAt = 5L)
         repository.notes.value = listOf(original)
