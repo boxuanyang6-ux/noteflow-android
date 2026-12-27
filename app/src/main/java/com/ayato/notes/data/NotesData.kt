@@ -15,6 +15,7 @@ import androidx.room3.Room
 import androidx.room3.RoomDatabase
 import androidx.room3.Transaction
 import androidx.room3.migration.Migration
+import java.io.File
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.async.executeSQL
 import androidx.sqlite.driver.AndroidSQLiteDriver
@@ -172,6 +173,30 @@ interface NoteDao {
     @Query("SELECT * FROM note_tags ORDER BY note_id, tag_id")
     suspend fun getAllNoteTagsForBackup(): List<NoteTagCrossRef>
 
+    @Query("SELECT * FROM audio_attachments ORDER BY note_id, created_at, id")
+    suspend fun getAllAudioAttachments(): List<AudioAttachmentEntity>
+
+    @Query("SELECT * FROM audio_attachments WHERE note_id = :noteId ORDER BY created_at, id")
+    suspend fun getAudioAttachmentsForNote(noteId: Long): List<AudioAttachmentEntity>
+
+    @Query("SELECT * FROM audio_attachments WHERE note_id IN (:noteIds)")
+    suspend fun getAudioAttachmentsForNotes(noteIds: List<Long>): List<AudioAttachmentEntity>
+
+    @Query("SELECT * FROM audio_attachments WHERE id = :id LIMIT 1")
+    suspend fun getAudioAttachment(id: String): AudioAttachmentEntity?
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAudioAttachment(attachment: AudioAttachmentEntity)
+
+    @Insert(onConflict = OnConflictStrategy.ABORT)
+    suspend fun insertAudioAttachments(attachments: List<AudioAttachmentEntity>)
+
+    @Query("DELETE FROM audio_attachments WHERE id = :id")
+    suspend fun deleteAudioAttachment(id: String): Int
+
+    @Query("SELECT relative_path FROM audio_attachments")
+    suspend fun getAllAudioAttachmentPaths(): List<String>
+
     @Query("DELETE FROM note_tags WHERE note_id = :noteId")
     suspend fun clearNoteTags(noteId: Long)
 
@@ -206,12 +231,28 @@ interface NoteDao {
         }
         return NotesBackupSnapshot(
             notes = notes,
-            tags = tagRows.map { tag -> NotesBackupTag(tag.id, tag.name, tag.colorArgb) }
+            tags = tagRows.map { tag -> NotesBackupTag(tag.id, tag.name, tag.colorArgb) },
+            attachments = getAllAudioAttachments().map { row ->
+                NotesBackupAttachment(
+                    id = row.id,
+                    noteId = row.noteId,
+                    fileName = row.fileName,
+                    mimeType = row.mimeType,
+                    byteCount = row.byteCount,
+                    durationMs = row.durationMs,
+                    createdAt = row.createdAt,
+                    sha256 = row.sha256,
+                    bytes = byteArrayOf()
+                )
+            }
         )
     }
 
     @Transaction
-    suspend fun importBackup(snapshot: NotesBackupSnapshot): NotesBackupImportSummary {
+    suspend fun importBackup(
+        snapshot: NotesBackupSnapshot,
+        stagedAttachments: List<AudioAttachmentEntity>
+    ): NotesBackupImportOutcome {
         val tagIdMap = linkedMapOf<Long, Long>()
         var importedTags = 0
         var reusedTags = 0
@@ -265,6 +306,7 @@ interface NoteDao {
         var importedNotes = 0
         var duplicateNotesSkipped = 0
         var reassignedNoteIds = 0
+        val noteIdMappings = linkedMapOf<Long, Long>()
 
         snapshot.notes.sortedBy(NotesBackupNote::id).forEach { sourceNote ->
             if (noteContentKey(sourceNote.title, sourceNote.body) in existingContent) {
@@ -293,16 +335,35 @@ interface NoteDao {
             if (mappedTagIds.isNotEmpty()) {
                 insertNoteTags(mappedTagIds.distinct().map { tagId -> NoteTagCrossRef(insertedId, tagId) })
             }
+            noteIdMappings[sourceNote.id] = insertedId
+            existingContent += noteContentKey(sourceNote.title, sourceNote.body)
             importedNotes++
         }
 
-        return NotesBackupImportSummary(
-            importedNotes = importedNotes,
-            duplicateNotesSkipped = duplicateNotesSkipped,
-            reassignedNoteIds = reassignedNoteIds,
-            importedTags = importedTags,
-            reusedTags = reusedTags,
-            renamedTags = renamedTags
+        var skippedAttachments = 0
+        val mappedAttachments = stagedAttachments.mapNotNull { staged ->
+            val noteId = noteIdMappings[staged.noteId]
+            if (noteId == null) {
+                skippedAttachments++
+                null
+            } else {
+                staged.copy(noteId = noteId)
+            }
+        }
+        if (mappedAttachments.isNotEmpty()) insertAudioAttachments(mappedAttachments)
+
+        return NotesBackupImportOutcome(
+            summary = NotesBackupImportSummary(
+                importedNotes = importedNotes,
+                duplicateNotesSkipped = duplicateNotesSkipped,
+                reassignedNoteIds = reassignedNoteIds,
+                importedTags = importedTags,
+                reusedTags = reusedTags,
+                renamedTags = renamedTags,
+                importedAttachments = mappedAttachments.size,
+                skippedAttachments = skippedAttachments
+            ),
+            noteIdMappings = noteIdMappings
         )
     }
 
@@ -353,7 +414,7 @@ interface NoteDao {
     suspend fun emptyRecycleBin(): Int
 }
 
-@Database(entities = [NoteEntity::class, TagEntity::class, NoteTagCrossRef::class], version = 6, exportSchema = true)
+@Database(entities = [NoteEntity::class, TagEntity::class, NoteTagCrossRef::class, AudioAttachmentEntity::class], version = 7, exportSchema = true)
 abstract class NotesDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
 }
@@ -398,6 +459,15 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
 val MIGRATION_5_6 = object : Migration(5, 6) {
     override suspend fun migrate(connection: SQLiteConnection) {
         connection.executeSQL("ALTER TABLE notes ADD COLUMN custom_color_argb INTEGER")
+    }
+}
+
+val MIGRATION_6_7 = object : Migration(6, 7) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.executeSQL(
+            "CREATE TABLE IF NOT EXISTS `audio_attachments` (`id` TEXT NOT NULL, `note_id` INTEGER NOT NULL, `relative_path` TEXT NOT NULL, `file_name` TEXT NOT NULL, `mime_type` TEXT NOT NULL, `byte_count` INTEGER NOT NULL, `duration_ms` INTEGER NOT NULL, `created_at` INTEGER NOT NULL, `sha256` TEXT NOT NULL, PRIMARY KEY(`id`), FOREIGN KEY(`note_id`) REFERENCES `notes`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        connection.executeSQL("CREATE INDEX IF NOT EXISTS `index_audio_attachments_note_id` ON `audio_attachments` (`note_id`)")
     }
 }
 
@@ -465,9 +535,18 @@ interface NotesRepository {
     suspend fun emptyRecycleBin(): Int
     suspend fun createBackupSnapshot(): NotesBackupSnapshot
     suspend fun importBackup(snapshot: NotesBackupSnapshot): NotesBackupImportSummary
+    suspend fun audioAttachments(noteId: Long): List<AudioAttachment> = emptyList()
+    suspend fun saveAudioAttachment(noteId: Long, source: File, durationMs: Long, fileName: String): AudioAttachment =
+        throw UnsupportedOperationException("语音附件存储不可用")
+    suspend fun audioAttachmentFile(id: String): File? = null
+    suspend fun deleteAudioAttachment(id: String): Boolean = false
 }
 
-class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
+class RoomNotesRepository(
+    private val dao: NoteDao,
+    attachmentDirectory: File? = null
+) : NotesRepository {
+    private val attachmentFiles = attachmentDirectory?.let(::AudioAttachmentFiles)
     private val pinMutex = Mutex()
     private val pinRevisions = mutableMapOf<Long, Long>()
 
@@ -502,15 +581,89 @@ class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
     override suspend fun getById(id: Long): Note? =
         dao.getById(id)?.toNote(dao.getTagsForNote(id).map(TagEntity::toTag))
 
-    override suspend fun createBackupSnapshot(): NotesBackupSnapshot = dao.createBackupSnapshot()
+    override suspend fun createBackupSnapshot(): NotesBackupSnapshot {
+        val snapshot = dao.createBackupSnapshot()
+        if (snapshot.attachments.isEmpty()) return snapshot
+        val files = checkNotNull(attachmentFiles) { "录音文件存储未配置" }
+        val attachmentRows = dao.getAllAudioAttachments().associateBy(AudioAttachmentEntity::id)
+        val totalAudioBytes = attachmentRows.values.sumOf(AudioAttachmentEntity::byteCount)
+        require(attachmentRows.size <= AudioAttachmentFiles.MAX_BACKUP_ATTACHMENTS) {
+            "录音附件超过 ${AudioAttachmentFiles.MAX_BACKUP_ATTACHMENTS} 个，暂不支持 ZIP 备份"
+        }
+        require(totalAudioBytes <= AudioAttachmentFiles.MAX_TOTAL_BACKUP_BYTES) {
+            "录音附件备份总大小超过 24 MB，暂不支持 ZIP 备份"
+        }
+        return snapshot.copy(attachments = snapshot.attachments.map { metadata ->
+            val row = checkNotNull(attachmentRows[metadata.id])
+            metadata.copy(bytes = files.read(row))
+        })
+    }
 
     override suspend fun importBackup(snapshot: NotesBackupSnapshot): NotesBackupImportSummary = pinMutex.withLock {
+        val files = if (snapshot.attachments.isEmpty()) null else checkNotNull(attachmentFiles) {
+            "录音文件存储未配置"
+        }
+        if (snapshot.attachments.isNotEmpty()) {
+            require(snapshot.attachments.all { attachment -> snapshot.notes.any { it.id == attachment.noteId } }) {
+                "备份附件引用了不存在的笔记"
+            }
+            snapshot.attachments.forEach { attachment ->
+                require(attachment.bytes.size.toLong() == attachment.byteCount) { "备份录音大小校验失败" }
+            }
+        }
         val priorIds = dao.getAllNotesForBackup().mapTo(mutableSetOf(), NoteEntity::id)
-        val result = dao.importBackup(snapshot)
-        dao.getAllNotesForBackup().asSequence()
-            .filterNot { it.id in priorIds }
-            .forEach { nextPinRevision(it.id) }
-        result
+        val stagedRows = mutableListOf<AudioAttachmentEntity>()
+        var databaseCommitted = false
+        try {
+            snapshot.attachments.forEach { attachment ->
+                stagedRows += checkNotNull(files).storeBackup(attachment.noteId, attachment)
+            }
+            val outcome = dao.importBackup(snapshot.copy(attachments = emptyList()), stagedRows)
+            databaseCommitted = true
+            dao.getAllNotesForBackup().asSequence()
+                .filterNot { it.id in priorIds }
+                .forEach { nextPinRevision(it.id) }
+            cleanupOrphanAudioFiles()
+            outcome.summary
+        } catch (error: Exception) {
+            if (!databaseCommitted) stagedRows.forEach { row -> runCatching { files?.delete(row) } }
+            throw error
+        }
+    }
+
+    override suspend fun audioAttachments(noteId: Long): List<AudioAttachment> =
+        dao.getAudioAttachmentsForNote(noteId).map(AudioAttachmentEntity::toAudioAttachment)
+
+    override suspend fun saveAudioAttachment(
+        noteId: Long,
+        source: File,
+        durationMs: Long,
+        fileName: String
+    ): AudioAttachment {
+        checkNotNull(dao.getById(noteId)) { "笔记已删除或不存在" }
+        val files = checkNotNull(attachmentFiles) { "录音文件存储未配置" }
+        val row = files.storeRecording(noteId, source, durationMs, fileName)
+        try {
+            dao.insertAudioAttachment(row)
+        } catch (error: Exception) {
+            files.delete(row)
+            throw error
+        }
+        return row.toAudioAttachment()
+    }
+
+    override suspend fun audioAttachmentFile(id: String): File? {
+        val row = dao.getAudioAttachment(id) ?: return null
+        val file = checkNotNull(attachmentFiles) { "录音文件存储未配置" }.resolve(row.relativePath)
+        return file.takeIf(File::isFile)
+    }
+
+    override suspend fun deleteAudioAttachment(id: String): Boolean {
+        val row = dao.getAudioAttachment(id) ?: return false
+        if (dao.deleteAudioAttachment(id) == 0) return false
+        val removed = checkNotNull(attachmentFiles) { "录音文件存储未配置" }.delete(row)
+        cleanupOrphanAudioFiles()
+        return removed
     }
 
     override suspend fun upsert(note: Note): Note = pinMutex.withLock {
@@ -619,12 +772,21 @@ class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
 
     override suspend fun permanentlyDelete(id: Long): Boolean = pinMutex.withLock {
         val deleted = dao.permanentlyDelete(id) > 0
-        if (deleted) nextPinRevision(id)
+        if (deleted) {
+            nextPinRevision(id)
+            cleanupOrphanAudioFiles()
+        }
         deleted
     }
 
     override suspend fun emptyRecycleBin(): Int = pinMutex.withLock {
-        dao.emptyRecycleBin()
+        val deletedCount = dao.emptyRecycleBin()
+        if (deletedCount > 0) cleanupOrphanAudioFiles()
+        deletedCount
+    }
+
+    private suspend fun cleanupOrphanAudioFiles() {
+        attachmentFiles?.deleteUnreferenced(dao.getAllAudioAttachmentPaths().toSet())
     }
 
     private suspend fun resolveTagIds(tags: List<Tag>): List<Long> {
@@ -658,6 +820,16 @@ private fun List<NoteEntity>.withTags(assignments: List<NoteTagAssignment>): Lis
 
 private fun TagEntity.toTag() = Tag(id = id, name = name, colorArgb = colorArgb)
 
+private fun AudioAttachmentEntity.toAudioAttachment() = AudioAttachment(
+    id = id,
+    noteId = noteId,
+    fileName = fileName,
+    mimeType = mimeType,
+    byteCount = byteCount,
+    durationMs = durationMs,
+    createdAt = createdAt
+)
+
 private fun NoteEntity.toNote(tags: List<Tag> = emptyList()) = Note(
     id = id,
     title = title,
@@ -684,9 +856,9 @@ private fun Note.toEntity() = NoteEntity(
 class NotesApplication : android.app.Application() {
     val repository: NotesRepository by lazy {
         val database = Room.databaseBuilder<NotesDatabase>(applicationContext, "ayato-notes.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
             .setDriver(AndroidSQLiteDriver())
             .build()
-        RoomNotesRepository(database.noteDao())
+        RoomNotesRepository(database.noteDao(), File(applicationContext.filesDir, "attachments"))
     }
 }

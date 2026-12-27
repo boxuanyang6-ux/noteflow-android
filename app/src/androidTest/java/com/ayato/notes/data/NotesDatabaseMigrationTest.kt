@@ -266,6 +266,64 @@ class NotesDatabaseMigrationTest {
         }
     }
 
+    @Test
+    fun migrationFromVersionSixAddsAttachmentTableWithoutChangingNotesOrTagLinks() = runBlocking {
+        migrationTestHelper.createDatabase(6).use { connection ->
+            connection.executeSQL(
+                "INSERT INTO notes (id, title, body, updated_at, created_at, is_pinned, is_deleted, color_key, custom_color_argb) VALUES (71, 'Active', 'Keep active', 900, 100, 1, 0, 3, NULL)"
+            )
+            connection.executeSQL(
+                "INSERT INTO notes (id, title, body, updated_at, created_at, is_pinned, is_deleted, color_key, custom_color_argb) VALUES (72, 'Deleted', 'Keep deleted', 800, 200, 0, 1, 4, 4278190335)"
+            )
+            connection.executeSQL("INSERT INTO tags (id, name, color_argb) VALUES (8, 'Existing', 4284960932)")
+            connection.executeSQL("INSERT INTO note_tags (note_id, tag_id) VALUES (71, 8)")
+        }
+
+        migrationTestHelper.runMigrationsAndValidate(7, listOf(MIGRATION_6_7)).use { connection ->
+            connection.prepare("SELECT id, title, body, updated_at, created_at, is_pinned, is_deleted, color_key, custom_color_argb FROM notes ORDER BY id").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(71L, statement.getLong(0))
+                assertEquals("Active", statement.getText(1))
+                assertEquals("Keep active", statement.getText(2))
+                assertEquals(900L, statement.getLong(3))
+                assertEquals(100L, statement.getLong(4))
+                assertTrue(statement.getBoolean(5))
+                assertFalse(statement.getBoolean(6))
+                assertEquals(3L, statement.getLong(7))
+                assertTrue(statement.isNull(8))
+                assertTrue(statement.step())
+                assertEquals(72L, statement.getLong(0))
+                assertEquals("Deleted", statement.getText(1))
+                assertTrue(statement.getBoolean(6))
+                assertEquals(4L, statement.getLong(7))
+                assertEquals(4_278_190_335L, statement.getLong(8))
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT note_id, tag_id FROM note_tags").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(71L, statement.getLong(0))
+                assertEquals(8L, statement.getLong(1))
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT COUNT(*) FROM audio_attachments").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(0L, statement.getLong(0))
+            }
+        }
+    }
+
+    @Test
+    fun migrationFromVersionSixSupportsAnEmptyDatabase() = runBlocking {
+        migrationTestHelper.createDatabase(6).close()
+
+        migrationTestHelper.runMigrationsAndValidate(7, listOf(MIGRATION_6_7)).use { connection ->
+            connection.prepare("SELECT COUNT(*) FROM audio_attachments").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(0L, statement.getLong(0))
+            }
+        }
+    }
+
     private companion object {
         const val DATABASE_NAME = "noteflow-migration-test.db"
     }

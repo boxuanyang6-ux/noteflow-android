@@ -21,7 +21,8 @@ data class NotesBackupNote(
 
 data class NotesBackupSnapshot(
     val notes: List<NotesBackupNote>,
-    val tags: List<NotesBackupTag>
+    val tags: List<NotesBackupTag>,
+    val attachments: List<NotesBackupAttachment> = emptyList()
 )
 
 data class NotesBackupImportSummary(
@@ -30,7 +31,14 @@ data class NotesBackupImportSummary(
     val reassignedNoteIds: Int,
     val importedTags: Int,
     val reusedTags: Int,
-    val renamedTags: Int
+    val renamedTags: Int,
+    val importedAttachments: Int = 0,
+    val skippedAttachments: Int = 0
+)
+
+data class NotesBackupImportOutcome(
+    val summary: NotesBackupImportSummary,
+    val noteIdMappings: Map<Long, Long>
 )
 
 internal data class NoteContentKey(val title: String, val body: String)

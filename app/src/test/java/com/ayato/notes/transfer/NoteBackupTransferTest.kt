@@ -1,6 +1,7 @@
 package com.ayato.notes.transfer
 
 import com.ayato.notes.data.NotesBackupNote
+import com.ayato.notes.data.NotesBackupAttachment
 import com.ayato.notes.data.NotesBackupSnapshot
 import com.ayato.notes.data.NotesBackupTag
 import org.json.JSONArray
@@ -11,6 +12,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -58,17 +60,76 @@ class NoteBackupTransferTest {
     }
 
     @Test
-    fun manifest_declares_markdown_and_explicitly_marks_attachments_unimplemented() {
+    fun manifest_declares_markdown_and_version_two_attachment_support() {
         val manifest = JSONObject(NoteBackupTransfer.encodeManifest(snapshot))
         val attachments = manifest.getJSONObject("attachmentCapability")
 
         assertEquals("noteflow-backup", manifest.getString("format"))
-        assertEquals(1, manifest.getInt("version"))
+        assertEquals(2, manifest.getInt("version"))
         assertEquals("markdown", manifest.getString("contentFormat"))
-        assertEquals("not_implemented", attachments.getString("status"))
-        assertFalse(attachments.getBoolean("supported"))
-        assertFalse(attachments.getBoolean("included"))
+        assertEquals("implemented", attachments.getString("status"))
+        assertTrue(attachments.getBoolean("supported"))
+        assertTrue(attachments.getBoolean("included"))
+        assertEquals(0, manifest.getJSONArray("attachments").length())
         assertTrue(manifest.getJSONArray("notes").getJSONObject(0).getString("body").contains("- [ ]"))
+    }
+
+    @Test
+    fun imports_legacy_version_one_manifest_without_attachments() {
+        val manifest = JSONObject(NoteBackupTransfer.encodeManifest(snapshot))
+            .put("version", 1)
+            .put("attachmentCapability", JSONObject().put("status", "not_implemented").put("supported", false).put("included", false))
+        manifest.remove("attachments")
+
+        val restored = NoteBackupTransfer.decodeArchive(zip("manifest.json", manifest.toString().toByteArray(StandardCharsets.UTF_8)))
+
+        assertEquals(snapshot.notes, restored.notes)
+        assertEquals(snapshot.tags, restored.tags)
+        assertTrue(restored.attachments.isEmpty())
+    }
+
+    @Test
+    fun version_two_archive_round_trips_real_audio_bytes_and_metadata() {
+        val audio = byteArrayOf(0, 1, 2, 3, 4, 5, 0x7F)
+        val attachment = NotesBackupAttachment(
+            id = "7a44a990-9063-4f3e-9189-9d152d61cbef",
+            noteId = 17,
+            fileName = "现场录音.m4a",
+            mimeType = "audio/mp4",
+            byteCount = audio.size.toLong(),
+            durationMs = 12_345,
+            createdAt = 1_700_000_000_777,
+            sha256 = sha256(audio),
+            bytes = audio
+        )
+
+        val restored = NoteBackupTransfer.decodeArchive(NoteBackupTransfer.encodeArchive(snapshot.copy(attachments = listOf(attachment))))
+
+        val actual = restored.attachments.single()
+        assertEquals(attachment.id, actual.id)
+        assertEquals(attachment.noteId, actual.noteId)
+        assertEquals(attachment.fileName, actual.fileName)
+        assertEquals(attachment.mimeType, actual.mimeType)
+        assertEquals(attachment.byteCount, actual.byteCount)
+        assertEquals(attachment.durationMs, actual.durationMs)
+        assertEquals(attachment.createdAt, actual.createdAt)
+        assertEquals(attachment.sha256, actual.sha256)
+        assertTrue(audio.contentEquals(actual.bytes))
+    }
+
+    @Test
+    fun rejects_manifest_that_declares_missing_audio_entry() {
+        val audio = byteArrayOf(1, 2, 3, 4)
+        val attachment = NotesBackupAttachment(
+            id = "7a44a990-9063-4f3e-9189-9d152d61cbef", noteId = 17, fileName = "录音.m4a",
+            mimeType = "audio/mp4", byteCount = audio.size.toLong(), durationMs = 1000, createdAt = 5,
+            sha256 = sha256(audio), bytes = audio
+        )
+        val manifest = NoteBackupTransfer.encodeManifest(snapshot.copy(attachments = listOf(attachment)))
+
+        assertBackupFailure("缺少附件文件") {
+            NoteBackupTransfer.decodeArchive(zip("manifest.json", manifest.toByteArray(StandardCharsets.UTF_8)))
+        }
     }
 
     @Test
@@ -101,10 +162,10 @@ class NoteBackupTransferTest {
     @Test
     fun rejects_unsupported_manifest_version_before_database_import() {
         val manifest = JSONObject(NoteBackupTransfer.encodeManifest(snapshot))
-            .put("version", 2)
+            .put("version", 99)
             .toString()
 
-        assertBackupFailure("版本 2 不受支持") {
+        assertBackupFailure("版本 99 不受支持") {
             NoteBackupTransfer.decodeArchive(zip("manifest.json", manifest.toByteArray(StandardCharsets.UTF_8)))
         }
     }
@@ -126,7 +187,7 @@ class NoteBackupTransferTest {
         }
 
         val manifest = NoteBackupTransfer.encodeManifest(snapshot).toByteArray(StandardCharsets.UTF_8)
-        assertBackupFailure("只包含一个 manifest") {
+        assertBackupFailure("未支持的文件条目") {
             NoteBackupTransfer.decodeArchive(zip("manifest.json" to manifest, "attachment.bin" to byteArrayOf(1, 2, 3)))
         }
     }
@@ -134,8 +195,8 @@ class NoteBackupTransferTest {
     @Test
     fun rejects_false_attachment_claims_and_missing_tag_relationships() {
         val attachmentManifest = JSONObject(NoteBackupTransfer.encodeManifest(snapshot))
-        attachmentManifest.getJSONObject("attachmentCapability").put("supported", true)
-        assertBackupFailure("附件数据") {
+        attachmentManifest.getJSONObject("attachmentCapability").put("included", false)
+        assertBackupFailure("附件能力声明无效") {
             NoteBackupTransfer.decodeArchive(zip("manifest.json", attachmentManifest.toString().toByteArray(StandardCharsets.UTF_8)))
         }
 
@@ -154,6 +215,9 @@ class NoteBackupTransferTest {
             assertTrue("Actual error: ${error.userMessage}", error.userMessage.contains(message, ignoreCase = true))
         }
     }
+
+    private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
+        .digest(bytes).joinToString("") { byte -> "%02x".format(byte) }
 
     private fun zip(name: String, manifest: ByteArray): ByteArray = zip(name to manifest)
 

@@ -1,5 +1,6 @@
 package com.ayato.notes.ui
-
+import android.content.Context
+import android.media.MediaPlayer
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.SavedStateHandle
@@ -7,6 +8,7 @@ import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.ayato.notes.data.Note
+import com.ayato.notes.data.AudioAttachment
 import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.NoteUnavailableException
 import com.ayato.notes.data.PinChange
@@ -170,7 +172,13 @@ data class EditorUiState(
     val saveStatus: SaveStatus = SaveStatus.SAVED,
     val customColorArgb: Long? = null,
     val canUndoBody: Boolean = false,
-    val canRedoBody: Boolean = false
+    val canRedoBody: Boolean = false,
+    val audioAttachments: List<AudioAttachment> = emptyList(),
+    val isRecording: Boolean = false,
+    val isRecordingPaused: Boolean = false,
+    val recordingDurationMs: Long = 0,
+    val playingAttachmentId: String? = null,
+    val voiceErrorMessage: String? = null
 )
 
 object EditorSavePolicy {
@@ -202,6 +210,9 @@ class EditorViewModel(
     private val saveMutex = Mutex()
     private val bodyHistory = EditorBodyHistory()
     private var debounceJob: Job? = null
+    private var recordingSession: VoiceRecordingSession? = null
+    private var recordingTimerJob: Job? = null
+    private var mediaPlayer: MediaPlayer? = null
 
     init {
         viewModelScope.launchSafely {
@@ -235,6 +246,7 @@ class EditorViewModel(
                             isLoading = false,
                             saveStatus = SaveStatus.SAVED
                         )
+                        refreshAudioAttachments(initialNoteId)
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -493,6 +505,175 @@ class EditorViewModel(
             check(wasDeleted) { "Note is no longer active" }
             deleted
         }
+    }
+
+    suspend fun startVoiceRecording(context: Context) {
+        if (recordingSession != null) return
+        try {
+            val noteId = ensureNoteSavedForAudio()
+            recordingSession = VoiceRecordingSession.start(context)
+            _uiState.value = _uiState.value.copy(
+                isRecording = true,
+                isRecordingPaused = false,
+                recordingDurationMs = 0,
+                voiceErrorMessage = null
+            )
+            recordingTimerJob = viewModelScope.launchSafely {
+                while (recordingSession != null) {
+                    val current = recordingSession ?: break
+                    _uiState.value = _uiState.value.copy(recordingDurationMs = current.durationMs())
+                    delay(250)
+                }
+            }
+            refreshAudioAttachments(noteId)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            _uiState.value = _uiState.value.copy(isRecording = false, voiceErrorMessage = error.message ?: "无法开始录音")
+        }
+    }
+
+    fun pauseVoiceRecording() {
+        try {
+            val session = checkNotNull(recordingSession)
+            session.pause()
+            _uiState.value = _uiState.value.copy(isRecordingPaused = true, recordingDurationMs = session.durationMs())
+        } catch (error: Exception) {
+            _uiState.value = _uiState.value.copy(voiceErrorMessage = error.message ?: "无法暂停录音")
+        }
+    }
+
+    fun onMicrophonePermissionDenied() {
+        _uiState.value = _uiState.value.copy(voiceErrorMessage = "未获麦克风权限，其他笔记功能仍可正常使用。")
+    }
+
+    fun resumeVoiceRecording() {
+        try {
+            val session = checkNotNull(recordingSession)
+            session.resume()
+            _uiState.value = _uiState.value.copy(isRecordingPaused = false, voiceErrorMessage = null)
+        } catch (error: Exception) {
+            _uiState.value = _uiState.value.copy(voiceErrorMessage = error.message ?: "无法继续录音")
+        }
+    }
+
+    suspend fun stopVoiceRecording() {
+        val session = recordingSession ?: return
+        recordingTimerJob?.cancel()
+        recordingTimerJob = null
+        recordingSession = null
+        _uiState.value = _uiState.value.copy(isRecording = false, isRecordingPaused = false)
+        try {
+            val duration = session.stop().coerceAtLeast(1L)
+            val noteId = checkNotNull(_uiState.value.noteId)
+            repository.saveAudioAttachment(noteId, session.file, duration, "录音-${System.currentTimeMillis()}.m4a")
+            session.file.delete()
+            refreshAudioAttachments(noteId)
+            _uiState.value = _uiState.value.copy(voiceErrorMessage = null)
+        } catch (cancelled: CancellationException) {
+            session.discard()
+            throw cancelled
+        } catch (error: Exception) {
+            session.discard()
+            _uiState.value = _uiState.value.copy(voiceErrorMessage = error.message ?: "录音保存失败")
+        }
+    }
+
+    fun cancelVoiceRecording() {
+        recordingTimerJob?.cancel()
+        recordingTimerJob = null
+        recordingSession?.discard()
+        recordingSession = null
+        _uiState.value = _uiState.value.copy(isRecording = false, isRecordingPaused = false, recordingDurationMs = 0)
+    }
+
+    suspend fun playAudioAttachment(id: String) {
+        if (_uiState.value.playingAttachmentId == id) {
+            stopAudioPlayback()
+            return
+        }
+        stopAudioPlayback()
+        try {
+            val file = checkNotNull(repository.audioAttachmentFile(id)) { "找不到录音文件" }
+            val player = MediaPlayer()
+            player.setDataSource(file.absolutePath)
+            player.setOnCompletionListener {
+                it.release()
+                if (mediaPlayer === it) mediaPlayer = null
+                _uiState.value = _uiState.value.copy(playingAttachmentId = null)
+            }
+            player.prepare()
+            player.start()
+            mediaPlayer = player
+            _uiState.value = _uiState.value.copy(playingAttachmentId = id, voiceErrorMessage = null)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            _uiState.value = _uiState.value.copy(voiceErrorMessage = error.message ?: "无法播放录音")
+        }
+    }
+
+    fun stopAudioPlayback() {
+        runCatching { mediaPlayer?.stop() }
+        mediaPlayer?.release()
+        mediaPlayer = null
+        _uiState.value = _uiState.value.copy(playingAttachmentId = null)
+    }
+
+    suspend fun deleteAudioAttachment(id: String): Boolean {
+        if (_uiState.value.playingAttachmentId == id) stopAudioPlayback()
+        return try {
+            val deleted = repository.deleteAudioAttachment(id)
+            val noteId = _uiState.value.noteId
+            if (deleted && noteId != null) refreshAudioAttachments(noteId)
+            if (!deleted) _uiState.value = _uiState.value.copy(voiceErrorMessage = "录音附件已不存在或文件删除失败")
+            deleted
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            _uiState.value = _uiState.value.copy(voiceErrorMessage = error.message ?: "无法删除录音")
+            false
+        }
+    }
+
+    private suspend fun refreshAudioAttachments(noteId: Long) {
+        _uiState.value = _uiState.value.copy(audioAttachments = repository.audioAttachments(noteId))
+    }
+
+    private suspend fun ensureNoteSavedForAudio(): Long {
+        val current = _uiState.value
+        current.noteId?.let { id ->
+            check(flush()) { "请先保存笔记更改后再录音" }
+            return id
+        }
+        val now = System.currentTimeMillis()
+        val saved = repository.upsert(
+            Note(
+                title = current.title,
+                body = current.body,
+                updatedAt = now,
+                createdAt = current.createdAt,
+                colorKey = current.colorKey,
+                tags = current.availableTags.filter { it.id in current.selectedTagIds },
+                customColorArgb = current.customColorArgb
+            )
+        )
+        val id = checkNotNull(saved.id)
+        savedStateHandle[NOTE_ID_STATE_KEY] = id
+        _uiState.value = _uiState.value.copy(
+            noteId = id,
+            updatedAt = saved.updatedAt,
+            createdAt = saved.createdAt,
+            savedVersion = _uiState.value.version,
+            saveStatus = SaveStatus.SAVED
+        )
+        return id
+    }
+
+    override fun onCleared() {
+        cancelVoiceRecording()
+        stopAudioPlayback()
+        super.onCleared()
     }
 }
 

@@ -1,11 +1,13 @@
 package com.ayato.notes.ui
 
+import android.Manifest
 import com.ayato.notes.widgets.NoteWidgetIntent
 import com.ayato.notes.widgets.WidgetNavigationRequest
 import android.animation.ValueAnimator
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
@@ -230,6 +232,11 @@ internal fun formatTagColorHex(colorArgb: Long): String =
 
 internal fun formatOpaqueColorHex(colorArgb: Long): String =
     String.format(Locale.ROOT, "#%06X", colorArgb and 0xFFFFFFL)
+
+private fun formatVoiceDuration(durationMs: Long): String {
+    val totalSeconds = (durationMs.coerceAtLeast(0L) / 1_000L).toInt()
+    return "%02d:%02d".format(Locale.ROOT, totalSeconds / 60, totalSeconds % 60)
+}
 
 private fun tagColor(colorArgb: Long): Color = Color(colorArgb.toInt())
 
@@ -1811,6 +1818,23 @@ private fun EditorScreen(
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
+    val context = LocalContext.current
+    val microphonePermissionLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (granted) scope.launch { viewModel.startVoiceRecording(context) }
+        else viewModel.onMicrophonePermissionDenied()
+    }
+    val lifecycleOwner = LocalLifecycleOwner.current
+    DisposableEffect(lifecycleOwner, viewModel) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_STOP && viewModel.uiState.value.isRecording) {
+                scope.launch { viewModel.stopVoiceRecording() }
+            }
+        }
+        lifecycleOwner.lifecycle.addObserver(observer)
+        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+    }
     var menuExpanded by remember { mutableStateOf(false) }
     var exportDialogVisible by rememberSaveable(state.noteId) { mutableStateOf(false) }
     LaunchedEffect(state.noteId) {
@@ -1889,7 +1913,6 @@ private fun EditorScreen(
             }
         } else {
             val focusManager = LocalFocusManager.current
-            val context = LocalContext.current
             var previewMode by rememberSaveable(state.noteId) { mutableStateOf(false) }
             var showChecklist by rememberSaveable(state.noteId) { mutableStateOf(false) }
             var bodyFieldValue by remember(state.noteId) { mutableStateOf(TextFieldValue(state.body)) }
@@ -2077,6 +2100,61 @@ private fun EditorScreen(
                             context.startActivity(Intent.createChooser(sendIntent, "分享笔记"))
                         }
                         Tool("导出") { exportDialogVisible = true }
+                    }
+                }
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Text("语音附件", modifier = Modifier.weight(1f), style = MaterialTheme.typography.titleSmall)
+                            if (!state.isRecording) {
+                                FilledTonalButton(
+                                    enabled = !state.isLoading,
+                                    onClick = {
+                                        if (context.checkSelfPermission(Manifest.permission.RECORD_AUDIO) == PackageManager.PERMISSION_GRANTED) {
+                                            scope.launch { viewModel.startVoiceRecording(context) }
+                                        } else {
+                                            microphonePermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+                                        }
+                                    }
+                                ) { Text("开始录音") }
+                            } else {
+                                Text("录制 ${formatVoiceDuration(state.recordingDurationMs)}", style = MaterialTheme.typography.labelLarge)
+                                TextButton(onClick = {
+                                    if (state.isRecordingPaused) viewModel.resumeVoiceRecording() else viewModel.pauseVoiceRecording()
+                                }) { Text(if (state.isRecordingPaused) "继续" else "暂停") }
+                                TextButton(onClick = { scope.launch { viewModel.stopVoiceRecording() } }) { Text("停止并保存") }
+                            }
+                        }
+                        state.voiceErrorMessage?.let { message ->
+                            Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                        }
+                        if (state.audioAttachments.isEmpty()) {
+                            Text("录音仅保存在此设备的应用内部存储。", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                        } else {
+                            state.audioAttachments.forEach { attachment ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "${attachment.fileName} · ${formatVoiceDuration(attachment.durationMs)}",
+                                        modifier = Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2
+                                    )
+                                    TextButton(onClick = { scope.launch { viewModel.playAudioAttachment(attachment.id) } }) {
+                                        Text(if (state.playingAttachmentId == attachment.id) "停止" else "播放")
+                                    }
+                                    TextButton(onClick = { scope.launch { viewModel.deleteAudioAttachment(attachment.id) } }) {
+                                        Text("删除")
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 if (!previewMode) {

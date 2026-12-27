@@ -18,8 +18,12 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.file.Files
 
 class NoteBackupRoomRoundTripTest {
+    private val attachmentRoots = mutableListOf<File>()
+
     @Test
     fun actual_room_export_import_into_clean_database_preserves_every_note_field_and_tag_link() = runBlocking {
         val (sourceDb, sourceRepository) = newRepository()
@@ -170,10 +174,175 @@ class NoteBackupRoomRoundTripTest {
         }
     }
 
+    @Test
+    fun actual_zip_audio_backup_restores_bytes_and_metadata_into_clean_room_and_file_directory() = runBlocking {
+        val (sourceDb, sourceRepository) = newRepository()
+        val (targetDb, targetRepository) = newRepository()
+        try {
+            val tag = sourceRepository.createTag("语音", 0xFF6750A4L)
+            val note = sourceRepository.upsert(
+                Note(
+                    title = "采访记录",
+                    body = "逐字稿稍后整理",
+                    createdAt = 1_700_000_010_001,
+                    updatedAt = 1_700_000_010_099,
+                    isPinned = true,
+                    tags = listOf(tag)
+                )
+            )
+            val audioBytes = byteArrayOf(0, 9, 18, 27, 36, 45, 54, 63, 0x7F)
+            val sourceFile = File.createTempFile("noteflow-test-audio-", ".m4a")
+            sourceFile.writeBytes(audioBytes)
+            val savedAttachment = sourceRepository.saveAudioAttachment(
+                requireNotNull(note.id), sourceFile, durationMs = 12_345, fileName = "采访.m4a"
+            )
+            sourceFile.delete()
+            assertEquals(audioBytes.size.toLong(), savedAttachment.byteCount)
+
+            val exported = ByteArrayOutputStream().also { NoteBackupTransfer.writeArchive(it, sourceRepository) }.toByteArray()
+            assertTrue(targetRepository.createBackupSnapshot().notes.isEmpty())
+            assertTrue(targetRepository.createBackupSnapshot().attachments.isEmpty())
+            val result = NoteBackupTransfer.restoreArchive(exported, targetRepository)
+
+            assertEquals(1, result.importedNotes)
+            assertEquals(1, result.importedAttachments)
+            assertEquals(0, result.skippedAttachments)
+            val restoredNote = targetRepository.createBackupSnapshot().notes.single()
+            assertEquals(note.title, restoredNote.title)
+            assertEquals(note.body, restoredNote.body)
+            assertEquals(note.createdAt, restoredNote.createdAt)
+            assertEquals(note.updatedAt, restoredNote.updatedAt)
+            assertEquals(note.isPinned, restoredNote.isPinned)
+            assertEquals(listOf(tag.id), restoredNote.tagIds)
+            val restoredAttachment = targetRepository.audioAttachments(restoredNote.id).single()
+            assertNotEquals(savedAttachment.id, restoredAttachment.id)
+            assertEquals(restoredNote.id, restoredAttachment.noteId)
+            assertEquals(savedAttachment.fileName, restoredAttachment.fileName)
+            assertEquals(savedAttachment.mimeType, restoredAttachment.mimeType)
+            assertEquals(savedAttachment.byteCount, restoredAttachment.byteCount)
+            assertEquals(savedAttachment.durationMs, restoredAttachment.durationMs)
+            assertEquals(savedAttachment.createdAt, restoredAttachment.createdAt)
+            assertTrue(requireNotNull(targetRepository.audioAttachmentFile(restoredAttachment.id)).readBytes().contentEquals(audioBytes))
+            val reExported = targetRepository.createBackupSnapshot().attachments.single()
+            assertTrue(reExported.bytes.contentEquals(audioBytes))
+        } finally {
+            sourceDb.close()
+            targetDb.close()
+            attachmentRoots.forEach(File::deleteRecursively)
+            attachmentRoots.clear()
+        }
+    }
+
+    @Test
+    fun attachment_follows_reassigned_note_id_and_duplicate_note_skips_its_audio() = runBlocking {
+        val (sourceDb, sourceRepository) = newRepository()
+        val (targetDb, targetRepository) = newRepository()
+        try {
+            val sourceNote = sourceRepository.upsert(Note(title = "来源", body = "内容", createdAt = 1, updatedAt = 2))
+            val bytes = byteArrayOf(7, 6, 5, 4)
+            val temp = File.createTempFile("noteflow-test-audio-", ".m4a").apply { writeBytes(bytes) }
+            sourceRepository.saveAudioAttachment(requireNotNull(sourceNote.id), temp, 2_000, "来源.m4a")
+            temp.delete()
+            val zip = ByteArrayOutputStream().also { NoteBackupTransfer.writeArchive(it, sourceRepository) }.toByteArray()
+            val conflictingLocal = targetRepository.upsert(Note(title = "本地", body = "不同内容", createdAt = 3, updatedAt = 4))
+            assertEquals(sourceNote.id, conflictingLocal.id)
+
+            val imported = NoteBackupTransfer.restoreArchive(zip, targetRepository)
+            assertEquals(1, imported.reassignedNoteIds)
+            val importedNote = targetRepository.createBackupSnapshot().notes.single { it.title == "来源" }
+            val linked = targetRepository.audioAttachments(importedNote.id).single()
+            assertNotEquals(sourceNote.id, linked.noteId)
+            assertTrue(requireNotNull(targetRepository.audioAttachmentFile(linked.id)).readBytes().contentEquals(bytes))
+
+            val duplicateDbPair = newRepository()
+            val (duplicateDb, duplicateRepository) = duplicateDbPair
+            try {
+                duplicateRepository.upsert(Note(title = "来源", body = "内容", createdAt = 90, updatedAt = 91))
+                val duplicateResult = NoteBackupTransfer.restoreArchive(zip, duplicateRepository)
+                assertEquals(1, duplicateResult.duplicateNotesSkipped)
+                assertEquals(1, duplicateResult.skippedAttachments)
+                assertTrue(duplicateRepository.createBackupSnapshot().attachments.isEmpty())
+            } finally {
+                duplicateDb.close()
+            }
+        } finally {
+            sourceDb.close()
+            targetDb.close()
+            attachmentRoots.forEach(File::deleteRecursively)
+            attachmentRoots.clear()
+        }
+    }
+
+    @Test
+    fun soft_delete_keeps_audio_and_permanent_delete_removes_metadata_and_private_file() = runBlocking {
+        val (database, repository) = newRepository()
+        try {
+            val note = repository.upsert(Note(title = "保留录音", body = "内容", createdAt = 10, updatedAt = 20))
+            val bytes = byteArrayOf(1, 3, 3, 7, 9)
+            val temp = File.createTempFile("noteflow-test-audio-", ".m4a").apply { writeBytes(bytes) }
+            val attachment = repository.saveAudioAttachment(requireNotNull(note.id), temp, 3_000, "保留.m4a")
+            temp.delete()
+            val file = requireNotNull(repository.audioAttachmentFile(attachment.id))
+
+            assertTrue(repository.softDelete(requireNotNull(note.id)))
+            assertEquals(1, repository.audioAttachments(requireNotNull(note.id)).size)
+            assertTrue(file.exists())
+            assertTrue(repository.restoreDeleted(requireNotNull(note.id)))
+            assertTrue(file.readBytes().contentEquals(bytes))
+            assertTrue(repository.softDelete(requireNotNull(note.id)))
+            assertTrue(repository.permanentlyDelete(requireNotNull(note.id)))
+
+            assertTrue(repository.audioAttachments(requireNotNull(note.id)).isEmpty())
+            assertFalse(file.exists())
+        } finally {
+            database.close()
+            attachmentRoots.forEach(File::deleteRecursively)
+            attachmentRoots.clear()
+        }
+    }
+
+    @Test
+    fun deleting_one_audio_and_emptying_recycle_bin_remove_only_their_private_files() = runBlocking {
+        val (database, repository) = newRepository()
+        try {
+            suspend fun addAudio(note: Note, bytes: ByteArray, name: String) = run {
+                val savedNote = repository.upsert(note)
+                val temp = File.createTempFile("noteflow-test-audio-", ".m4a").apply { writeBytes(bytes) }
+                val attachment = repository.saveAudioAttachment(requireNotNull(savedNote.id), temp, 1_500, name)
+                temp.delete()
+                savedNote to (attachment to requireNotNull(repository.audioAttachmentFile(attachment.id)))
+            }
+            val active = addAudio(Note(title = "活动", body = "保留", createdAt = 1, updatedAt = 1), byteArrayOf(1, 2), "active.m4a")
+            val deleted = addAudio(Note(title = "回收站", body = "清空", createdAt = 2, updatedAt = 2), byteArrayOf(3, 4), "deleted.m4a")
+            val deletedId = requireNotNull(deleted.first.id)
+            assertTrue(repository.softDelete(deletedId))
+
+            val activeAttachment = active.second.first
+            val activeFile = active.second.second
+            assertTrue(repository.deleteAudioAttachment(activeAttachment.id))
+            assertFalse(activeFile.exists())
+            assertTrue(repository.audioAttachments(requireNotNull(active.first.id)).isEmpty())
+
+            val kept = addAudio(active.first, byteArrayOf(5, 6, 7), "keep.m4a")
+            val keptFile = kept.second.second
+            val deletedFile = deleted.second.second
+            assertEquals(1, repository.emptyRecycleBin())
+            assertFalse(deletedFile.exists())
+            assertTrue(keptFile.exists())
+            assertEquals(1, repository.audioAttachments(requireNotNull(active.first.id)).size)
+        } finally {
+            database.close()
+            attachmentRoots.forEach(File::deleteRecursively)
+            attachmentRoots.clear()
+        }
+    }
+
     private fun newRepository(): Pair<NotesDatabase, NotesRepository> {
         val database = Room.inMemoryDatabaseBuilder<NotesDatabase>()
             .setDriver(BundledSQLiteDriver())
             .build()
-        return database to RoomNotesRepository(database.noteDao())
+        val root = Files.createTempDirectory("noteflow-attachments-").toFile()
+        attachmentRoots += root
+        return database to RoomNotesRepository(database.noteDao(), root)
     }
 }
