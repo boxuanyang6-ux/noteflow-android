@@ -3,8 +3,10 @@ package com.ayato.notes.transfer
 import android.content.Context
 import android.net.Uri
 import com.ayato.notes.data.AudioAttachmentFiles
+import com.ayato.notes.data.ImageAttachmentFiles
 import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.NotesBackupAttachment
+import com.ayato.notes.data.NotesBackupImageAttachment
 import com.ayato.notes.data.NotesBackupImportSummary
 import com.ayato.notes.data.NotesBackupNote
 import com.ayato.notes.data.NotesBackupSnapshot
@@ -51,6 +53,7 @@ internal object NoteBackupTransfer {
     private const val MAX_TAGS_PER_NOTE = 5_000
     private const val MAX_TAG_NAME_LENGTH = 40
     private const val MAX_ATTACHMENTS = 200
+    private const val MAX_IMAGE_ATTACHMENTS = 200
     private const val MAX_TOTAL_UNCOMPRESSED_BYTES = 24 * 1024 * 1024
     private const val UUID_PATTERN = "[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}"
 
@@ -114,7 +117,8 @@ internal object NoteBackupTransfer {
         if (manifest.size > MAX_MANIFEST_BYTES) {
             throw NoteBackupTransferException("备份 manifest 超过 20 MB，暂不支持导出。")
         }
-        val totalBytes = manifest.size.toLong() + snapshot.attachments.sumOf { it.bytes.size.toLong() }
+        val totalBytes = manifest.size.toLong() + snapshot.attachments.sumOf { it.bytes.size.toLong() } +
+            snapshot.imageAttachments.sumOf { it.bytes.size.toLong() }
         if (totalBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) {
             throw NoteBackupTransferException("备份解压后内容超过 24 MB，暂不支持导出。")
         }
@@ -123,6 +127,9 @@ internal object NoteBackupTransfer {
                 putEntry(zip, MANIFEST_ENTRY, manifest)
                 snapshot.attachments.sortedBy(NotesBackupAttachment::id).forEach { attachment ->
                     putEntry(zip, attachmentEntryName(attachment.id), attachment.bytes)
+                }
+                snapshot.imageAttachments.sortedBy(NotesBackupImageAttachment::id).forEach { attachment ->
+                    putEntry(zip, imageEntryName(attachment), attachment.bytes)
                 }
             }
         } catch (error: IOException) {
@@ -238,6 +245,21 @@ internal object NoteBackupTransfer {
                 )
             }
         }
+        val imageAttachments = JSONArray().apply {
+            snapshot.imageAttachments.sortedBy(NotesBackupImageAttachment::id).forEach { attachment ->
+                put(
+                    JSONObject()
+                        .put("id", attachment.id)
+                        .put("noteId", attachment.noteId)
+                        .put("fileName", attachment.fileName)
+                        .put("mimeType", attachment.mimeType)
+                        .put("byteCount", attachment.byteCount)
+                        .put("createdAt", attachment.createdAt)
+                        .put("sha256", attachment.sha256)
+                        .put("entryName", imageEntryName(attachment))
+                )
+            }
+        }
         return try {
             JSONObject()
                 .put("format", FORMAT_NAME)
@@ -251,6 +273,7 @@ internal object NoteBackupTransfer {
                 .put("tags", tags)
                 .put("notes", notes)
                 .put("attachments", attachments)
+                .put("imageAttachments", imageAttachments)
                 .toString()
         } catch (error: JSONException) {
             throw NoteBackupTransferException("生成 ZIP manifest 失败：${error.message ?: "JSON 编码错误。"}", error)
@@ -271,7 +294,11 @@ internal object NoteBackupTransfer {
         if (version == LEGACY_FORMAT_VERSION.toLong()) {
             requireKeys(root, baseKeys, "manifest")
         } else if (version == FORMAT_VERSION.toLong()) {
-            requireKeys(root, baseKeys + "attachments", "manifest")
+            val v2Keys = baseKeys + "attachments"
+            val v2ImageKeys = v2Keys + "imageAttachments"
+            if (root.keys().asSequence().toSet() !in setOf(v2Keys, v2ImageKeys)) {
+                throw NoteBackupTransferException("ZIP manifest 的字段缺失或含有当前版本不支持的字段。")
+            }
         } else {
             throw NoteBackupTransferException("ZIP manifest 版本 $version 不受支持；当前支持版本 1 和 $FORMAT_VERSION。")
         }
@@ -366,15 +393,54 @@ internal object NoteBackupTransfer {
                 }
             }
         }
+        val imageAttachments = if (version != FORMAT_VERSION.toLong() || !root.has("imageAttachments")) {
+            emptyList()
+        } else {
+            val array = root.optJSONArray("imageAttachments")
+                ?: throw NoteBackupTransferException("ZIP manifest 的 imageAttachments 字段必须是数组。")
+            if (array.length() > MAX_IMAGE_ATTACHMENTS) throw NoteBackupTransferException("ZIP 包含超过 $MAX_IMAGE_ATTACHMENTS 个图片附件。")
+            buildList {
+                repeat(array.length()) { index ->
+                    val item = array.optJSONObject(index)
+                        ?: throw NoteBackupTransferException("ZIP manifest 的第 ${index + 1} 个图片附件格式错误。")
+                    requireKeys(item, setOf("id", "noteId", "fileName", "mimeType", "byteCount", "createdAt", "sha256", "entryName"), "imageAttachment")
+                    val id = item.requiredString("id")
+                    val mimeType = item.requiredString("mimeType")
+                    val entryName = item.requiredString("entryName")
+                    if (entryName != imageEntryName(id, mimeType)) throw NoteBackupTransferException("图片附件条目名称与 manifest 不一致。")
+                    val contents = archiveAttachments[entryName]
+                        ?: throw NoteBackupTransferException("ZIP 缺少图片文件：${item.requiredString("fileName")}")
+                    val byteCount = item.requiredLong("byteCount")
+                    if (byteCount != contents.size.toLong()) throw NoteBackupTransferException("ZIP 图片大小与 manifest 不匹配。")
+                    add(
+                        NotesBackupImageAttachment(
+                            id = id,
+                            noteId = item.requiredLong("noteId"),
+                            fileName = item.requiredString("fileName"),
+                            mimeType = mimeType,
+                            byteCount = byteCount,
+                            createdAt = item.requiredLong("createdAt"),
+                            sha256 = item.requiredString("sha256"),
+                            bytes = contents
+                        )
+                    )
+                }
+            }
+        }
         val declaredEntries = attachments.mapTo(mutableSetOf()) { attachmentEntryName(it.id) }
-        if (archiveAttachments.keys != declaredEntries) throw NoteBackupTransferException("ZIP 包含未声明或重复的录音附件条目。")
-        return NotesBackupSnapshot(notes = notes, tags = tags, attachments = attachments).also(::validateSnapshot)
+        declaredEntries += imageAttachments.map { imageEntryName(it.id, it.mimeType) }
+        if (archiveAttachments.keys != declaredEntries) throw NoteBackupTransferException("ZIP 包含未声明或重复的附件条目。")
+        return NotesBackupSnapshot(notes = notes, tags = tags, attachments = attachments, imageAttachments = imageAttachments).also(::validateSnapshot)
     }
 
     private fun validateSnapshot(snapshot: NotesBackupSnapshot) {
         if (snapshot.notes.size > MAX_NOTES) throw NoteBackupTransferException("备份包含超过 $MAX_NOTES 篇笔记，暂不支持处理。")
         if (snapshot.tags.size > MAX_TAGS) throw NoteBackupTransferException("备份包含超过 $MAX_TAGS 个标签，暂不支持处理。")
         if (snapshot.attachments.size > MAX_ATTACHMENTS) throw NoteBackupTransferException("备份包含超过 $MAX_ATTACHMENTS 个录音附件。")
+        if (snapshot.imageAttachments.size > MAX_IMAGE_ATTACHMENTS) throw NoteBackupTransferException("备份包含超过 $MAX_IMAGE_ATTACHMENTS 个图片附件。")
+        if (snapshot.attachments.size + snapshot.imageAttachments.size > AudioAttachmentFiles.MAX_BACKUP_ATTACHMENTS) {
+            throw NoteBackupTransferException("备份中的音频与图片附件合计超过 ${AudioAttachmentFiles.MAX_BACKUP_ATTACHMENTS} 个。")
+        }
         val tagIds = mutableSetOf<Long>()
         val tagNames = mutableSetOf<String>()
         snapshot.tags.forEach { tag ->
@@ -410,6 +476,31 @@ internal object NoteBackupTransfer {
             if (attachment.durationMs !in 1..AudioAttachmentFiles.MAX_DURATION_MS) throw NoteBackupTransferException("ZIP manifest 包含无效的录音时长。")
             if (!attachment.sha256.matches(Regex("[a-fA-F0-9]{64}")) || sha256(attachment.bytes) != attachment.sha256.lowercase(Locale.ROOT)) {
                 throw NoteBackupTransferException("ZIP 附件 SHA-256 校验失败：${attachment.fileName}")
+            }
+            totalAttachmentBytes += attachment.bytes.size
+            if (totalAttachmentBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) throw NoteBackupTransferException("ZIP 附件解压总大小超过 24 MB。")
+        }
+        val imageIds = mutableSetOf<String>()
+        snapshot.imageAttachments.forEach { attachment ->
+            if (!attachment.id.matches(Regex(UUID_PATTERN))) throw NoteBackupTransferException("ZIP manifest 包含无效的图片附件 ID。")
+            if (!imageIds.add(attachment.id)) throw NoteBackupTransferException("ZIP manifest 包含重复的图片附件 ID。")
+            if (attachment.noteId !in noteIds) throw NoteBackupTransferException("ZIP 图片附件引用了不存在的笔记。")
+            if (attachment.fileName.isBlank() || attachment.fileName.length > 120 || '/' in attachment.fileName || '\\' in attachment.fileName || attachment.fileName.any(Char::isISOControl)) {
+                throw NoteBackupTransferException("ZIP manifest 包含不安全或无效的图片文件名。")
+            }
+            if (attachment.mimeType !in setOf(ImageAttachmentFiles.MIME_JPEG, ImageAttachmentFiles.MIME_PNG, ImageAttachmentFiles.MIME_WEBP)) {
+                throw NoteBackupTransferException("ZIP manifest 包含不支持的图片 MIME 类型。")
+            }
+            if (attachment.byteCount !in 1..ImageAttachmentFiles.MAX_ATTACHMENT_BYTES.toLong() || attachment.byteCount != attachment.bytes.size.toLong()) {
+                throw NoteBackupTransferException("ZIP manifest 包含无效的图片文件大小。")
+            }
+            val extension = ImageAttachmentFiles.archiveExtension(attachment.mimeType)
+            if (!attachment.fileName.endsWith(".$extension", ignoreCase = true)) throw NoteBackupTransferException("ZIP 图片文件名扩展名与 MIME 类型不一致。")
+            if (!attachment.sha256.matches(Regex("[a-fA-F0-9]{64}")) || sha256(attachment.bytes) != attachment.sha256.lowercase(Locale.ROOT)) {
+                throw NoteBackupTransferException("ZIP 图片 SHA-256 校验失败：${attachment.fileName}")
+            }
+            if (!ImageAttachmentFiles.hasValidImageHeader(attachment.bytes, attachment.mimeType)) {
+                throw NoteBackupTransferException("ZIP 图片内容与 MIME 类型不匹配：${attachment.fileName}")
             }
             totalAttachmentBytes += attachment.bytes.size
             if (totalAttachmentBytes > MAX_TOTAL_UNCOMPRESSED_BYTES) throw NoteBackupTransferException("ZIP 附件解压总大小超过 24 MB。")
@@ -494,7 +585,7 @@ internal object NoteBackupTransfer {
         val directorySize = readU32(bytes, endOffset + 12)
         val directoryOffset = readU32(bytes, endOffset + 16)
         if (disk != 0 || centralDisk != 0 || entriesOnDisk != entryCount) throw NoteBackupTransferException("不支持分卷 ZIP 备份。")
-        if (entryCount !in 1..(MAX_ATTACHMENTS + 1)) throw NoteBackupTransferException("ZIP 备份条目数量超出允许范围。")
+        if (entryCount !in 1..(MAX_ATTACHMENTS + MAX_IMAGE_ATTACHMENTS + 1)) throw NoteBackupTransferException("ZIP 备份条目数量超出允许范围。")
         if (directorySize == 0xFFFFFFFFL || directoryOffset == 0xFFFFFFFFL) throw NoteBackupTransferException("暂不支持 ZIP64 备份包。")
         if (directoryOffset + directorySize != endOffset.toLong()) throw NoteBackupTransferException("ZIP 备份包损坏：central directory 范围无效。")
         var cursor = directoryOffset.toInt()
@@ -523,12 +614,13 @@ internal object NoteBackupTransfer {
             val nameStart = cursor + 46
             val name = decodeUtf8(bytes.copyOfRange(nameStart, nameStart + nameLength))
             validateEntryName(name)
-            if (name != MANIFEST_ENTRY && !name.matches(Regex("attachments/$UUID_PATTERN\\.m4a"))) {
+            if (name != MANIFEST_ENTRY && !name.matches(Regex("attachments/$UUID_PATTERN\\.m4a")) &&
+                !name.matches(Regex("image_attachments/$UUID_PATTERN\\.(?:jpg|png|webp)"))) {
                 throw NoteBackupTransferException("ZIP 包含未支持的文件条目。")
             }
             if (entries.any { it.name == name }) throw NoteBackupTransferException("ZIP 包含重复的文件条目。")
             val sizeLimit = if (name == MANIFEST_ENTRY) maxManifestBytes.toLong() else AudioAttachmentFiles.MAX_ATTACHMENT_BYTES.toLong()
-            if (uncompressed > sizeLimit) throw NoteBackupTransferException(if (name == MANIFEST_ENTRY) "ZIP manifest 超过 ${maxManifestBytes / (1024 * 1024)} MB。" else "ZIP 单个录音附件超过 10 MB。")
+            if (uncompressed > sizeLimit) throw NoteBackupTransferException(if (name == MANIFEST_ENTRY) "ZIP manifest 超过 ${maxManifestBytes / (1024 * 1024)} MB。" else "ZIP 单个附件超过 10 MB。")
             if (uncompressed > MAX_TOTAL_UNCOMPRESSED_BYTES) throw NoteBackupTransferException("ZIP 解压后内容超过允许大小。")
             if (uncompressed > 1_000_000 && (compressed == 0L || uncompressed / compressed.coerceAtLeast(1) > 1_000)) {
                 throw NoteBackupTransferException("ZIP 条目压缩比例异常，已拒绝导入。")
@@ -625,6 +717,12 @@ internal object NoteBackupTransfer {
 
     private fun attachmentEntryName(id: String) = "attachments/$id.m4a"
 
+    private fun imageEntryName(attachment: NotesBackupImageAttachment): String =
+        imageEntryName(attachment.id, attachment.mimeType)
+
+    private fun imageEntryName(id: String, mimeType: String): String =
+        "image_attachments/$id.${ImageAttachmentFiles.archiveExtension(mimeType)}"
+
     private fun sha256(bytes: ByteArray): String = MessageDigest.getInstance("SHA-256")
         .digest(bytes).joinToString("") { byte -> "%02x".format(byte) }
 
@@ -695,5 +793,7 @@ internal fun backupRestoreMessage(summary: NotesBackupImportSummary): String = b
     if (summary.renamedTags > 0) append("，同名异色标签重命名 ${summary.renamedTags} 个")
     append("；恢复录音附件 ${summary.importedAttachments} 个")
     if (summary.skippedAttachments > 0) append("，因重复笔记跳过附件 ${summary.skippedAttachments} 个")
+    append("；恢复图片附件 ${summary.importedImageAttachments} 个")
+    if (summary.skippedImageAttachments > 0) append("，因重复笔记跳过图片 ${summary.skippedImageAttachments} 个")
     append("。")
 }

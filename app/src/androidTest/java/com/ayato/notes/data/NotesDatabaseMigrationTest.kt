@@ -375,6 +375,62 @@ class NotesDatabaseMigrationTest {
         }
     }
 
+    @Test
+    fun migrationFromVersionEightPreservesExistingDataAndAddsEmptyImageTable() = runBlocking {
+        migrationTestHelper.createDatabase(8).use { connection ->
+            connection.executeSQL(
+                "INSERT INTO notes (id, title, body, updated_at, created_at, is_pinned, is_deleted, color_key, custom_color_argb) VALUES (81, 'Keep note', 'Existing body', 900, 100, 1, 0, 3, NULL)"
+            )
+            connection.executeSQL(
+                "INSERT INTO audio_attachments (id, note_id, relative_path, file_name, mime_type, byte_count, duration_ms, created_at, sha256) VALUES ('audio-81', 81, 'audio-81.m4a', 'clip.m4a', 'audio/mp4', 17, 1234, 300, 'sha256')"
+            )
+            connection.executeSQL("INSERT INTO note_links (source_note_id, target_note_id, target_title) VALUES (81, 999, 'Broken target')")
+        }
+
+        migrationTestHelper.runMigrationsAndValidate(9, listOf(MIGRATION_8_9)).use { connection ->
+            connection.prepare("SELECT id, title, body, is_pinned FROM notes").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(81L, statement.getLong(0))
+                assertEquals("Keep note", statement.getText(1))
+                assertEquals("Existing body", statement.getText(2))
+                assertTrue(statement.getBoolean(3))
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT id, note_id, file_name, byte_count, duration_ms FROM audio_attachments").use { statement ->
+                assertTrue(statement.step())
+                assertEquals("audio-81", statement.getText(0))
+                assertEquals(81L, statement.getLong(1))
+                assertEquals("clip.m4a", statement.getText(2))
+                assertEquals(17L, statement.getLong(3))
+                assertEquals(1234L, statement.getLong(4))
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT source_note_id, target_note_id, target_title FROM note_links").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(81L, statement.getLong(0))
+                assertEquals(999L, statement.getLong(1))
+                assertEquals("Broken target", statement.getText(2))
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT COUNT(*) FROM image_attachments").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(0L, statement.getLong(0))
+            }
+        }
+    }
+
+    @Test
+    fun migrationFromVersionEightSupportsAnEmptyDatabase() = runBlocking {
+        migrationTestHelper.createDatabase(8).close()
+
+        migrationTestHelper.runMigrationsAndValidate(9, listOf(MIGRATION_8_9)).use { connection ->
+            connection.prepare("SELECT COUNT(*) FROM image_attachments").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(0L, statement.getLong(0))
+            }
+        }
+    }
+
     private companion object {
         const val DATABASE_NAME = "noteflow-migration-test.db"
     }

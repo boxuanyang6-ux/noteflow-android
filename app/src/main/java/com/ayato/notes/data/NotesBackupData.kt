@@ -22,7 +22,8 @@ data class NotesBackupNote(
 data class NotesBackupSnapshot(
     val notes: List<NotesBackupNote>,
     val tags: List<NotesBackupTag>,
-    val attachments: List<NotesBackupAttachment> = emptyList()
+    val attachments: List<NotesBackupAttachment> = emptyList(),
+    val imageAttachments: List<NotesBackupImageAttachment> = emptyList()
 )
 
 data class NotesBackupImportSummary(
@@ -33,7 +34,9 @@ data class NotesBackupImportSummary(
     val reusedTags: Int,
     val renamedTags: Int,
     val importedAttachments: Int = 0,
-    val skippedAttachments: Int = 0
+    val skippedAttachments: Int = 0,
+    val importedImageAttachments: Int = 0,
+    val skippedImageAttachments: Int = 0
 )
 
 data class NotesBackupImportOutcome(

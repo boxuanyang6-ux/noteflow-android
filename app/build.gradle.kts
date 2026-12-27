@@ -72,6 +72,7 @@ dependencies {
     ksp("androidx.room3:room3-compiler:3.0.3")
     implementation("androidx.sqlite:sqlite-framework:2.7.1")
     implementation("androidx.sqlite:sqlite-async-android:2.7.1")
+    implementation("com.google.mlkit:text-recognition-chinese:16.0.1")
 
     debugImplementation("androidx.compose.ui:ui-tooling")
 

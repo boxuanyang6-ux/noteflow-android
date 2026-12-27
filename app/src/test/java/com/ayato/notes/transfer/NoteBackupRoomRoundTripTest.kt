@@ -20,6 +20,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
@@ -513,6 +514,84 @@ class NoteBackupRoomRoundTripTest {
             assertEquals(1, repository.audioAttachments(requireNotNull(active.first.id)).size)
         } finally {
             database.close()
+            attachmentRoots.forEach(File::deleteRecursively)
+            attachmentRoots.clear()
+        }
+    }
+
+    @Test
+    fun actual_zip_image_backup_restores_bytes_and_metadata_into_clean_room_then_respects_soft_and_permanent_delete() = runBlocking {
+        val (sourceDb, sourceRepository) = newRepository()
+        val (targetDb, targetRepository) = newRepository()
+        try {
+            val tag = sourceRepository.createTag("图片", 0xFF6750A4L)
+            val note = sourceRepository.upsert(
+                Note(
+                    title = "白板记录",
+                    body = "确认后的 OCR 正文",
+                    createdAt = 1_700_000_020_001,
+                    updatedAt = 1_700_000_020_099,
+                    isPinned = true,
+                    colorKey = NoteColor.SECONDARY.key,
+                    tags = listOf(tag)
+                )
+            )
+            val imageBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0x31, 0x32, 0x33)
+            val sourceAttachment = sourceRepository.saveImageAttachment(
+                requireNotNull(note.id),
+                ByteArrayInputStream(imageBytes),
+                "白板照片.jpeg",
+                "IMAGE/JPEG; charset=binary"
+            )
+            val sourceImageFile = requireNotNull(sourceRepository.imageAttachmentFile(sourceAttachment.id))
+            val sourceSnapshot = sourceRepository.createBackupSnapshot()
+            assertTrue(sourceSnapshot.imageAttachments.single().bytes.contentEquals(imageBytes))
+
+            val actualZip = ByteArrayOutputStream().also { NoteBackupTransfer.writeArchive(it, sourceRepository) }.toByteArray()
+            assertTrue(targetRepository.createBackupSnapshot().notes.isEmpty())
+            assertTrue(targetRepository.createBackupSnapshot().imageAttachments.isEmpty())
+            val imported = NoteBackupTransfer.restoreArchive(actualZip, targetRepository)
+
+            assertEquals(1, imported.importedNotes)
+            assertEquals(1, imported.importedImageAttachments)
+            assertEquals(0, imported.skippedImageAttachments)
+            val restoredNote = targetRepository.createBackupSnapshot().notes.single()
+            assertEquals(note.title, restoredNote.title)
+            assertEquals(note.body, restoredNote.body)
+            assertEquals(note.createdAt, restoredNote.createdAt)
+            assertEquals(note.updatedAt, restoredNote.updatedAt)
+            assertEquals(note.isPinned, restoredNote.isPinned)
+            assertEquals(note.colorKey, restoredNote.colorKey)
+            assertEquals(listOf(tag.id), restoredNote.tagIds)
+            val restoredAttachment = targetRepository.imageAttachments(restoredNote.id).single()
+            assertNotEquals(sourceAttachment.id, restoredAttachment.id)
+            assertEquals(restoredNote.id, restoredAttachment.noteId)
+            assertEquals("白板照片.jpg", restoredAttachment.fileName)
+            assertEquals("image/jpeg", restoredAttachment.mimeType)
+            assertEquals(imageBytes.size.toLong(), restoredAttachment.byteCount)
+            assertEquals(sourceAttachment.createdAt, restoredAttachment.createdAt)
+            val restoredFile = requireNotNull(targetRepository.imageAttachmentFile(restoredAttachment.id))
+            assertTrue(restoredFile.readBytes().contentEquals(imageBytes))
+            assertNotEquals(sourceImageFile.canonicalPath, restoredFile.canonicalPath)
+            assertTrue(targetRepository.createBackupSnapshot().imageAttachments.single().bytes.contentEquals(imageBytes))
+
+            val duplicate = NoteBackupTransfer.restoreArchive(actualZip, targetRepository)
+            assertEquals(1, duplicate.duplicateNotesSkipped)
+            assertEquals(0, duplicate.importedImageAttachments)
+            assertEquals(1, duplicate.skippedImageAttachments)
+            assertEquals(1, targetRepository.imageAttachments(restoredNote.id).size)
+
+            assertTrue(targetRepository.softDelete(requireNotNull(restoredNote.id)))
+            assertEquals(1, targetRepository.imageAttachments(restoredNote.id).size)
+            assertTrue(restoredFile.exists())
+            assertTrue(targetRepository.restoreDeleted(requireNotNull(restoredNote.id)))
+            assertTrue(targetRepository.softDelete(requireNotNull(restoredNote.id)))
+            assertTrue(targetRepository.permanentlyDelete(requireNotNull(restoredNote.id)))
+            assertTrue(targetRepository.imageAttachments(restoredNote.id).isEmpty())
+            assertFalse(restoredFile.exists())
+        } finally {
+            sourceDb.close()
+            targetDb.close()
             attachmentRoots.forEach(File::deleteRecursively)
             attachmentRoots.clear()
         }

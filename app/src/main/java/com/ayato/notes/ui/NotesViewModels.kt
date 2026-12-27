@@ -1,6 +1,8 @@
 package com.ayato.notes.ui
 import android.content.Context
 import android.media.MediaPlayer
+import android.net.Uri
+import android.provider.OpenableColumns
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.SavedStateHandle
@@ -9,6 +11,7 @@ import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
 import com.ayato.notes.data.Note
 import com.ayato.notes.data.AudioAttachment
+import com.ayato.notes.data.ImageAttachment
 import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.NoteGraph
 import com.ayato.notes.data.NoteLinkInfo
@@ -34,6 +37,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.FileInputStream
 import java.util.Locale
 
 class NotesViewModel(
@@ -179,6 +183,11 @@ data class EditorUiState(
     val canUndoBody: Boolean = false,
     val canRedoBody: Boolean = false,
     val audioAttachments: List<AudioAttachment> = emptyList(),
+    val imageAttachments: List<ImageAttachment> = emptyList(),
+    val imageOcrStatus: ImageOcrStatus = ImageOcrStatus.IDLE,
+    val ocrAttachmentId: String? = null,
+    val recognizedImageText: String = "",
+    val imageErrorMessage: String? = null,
     val isRecording: Boolean = false,
     val isRecordingPaused: Boolean = false,
     val recordingDurationMs: Long = 0,
@@ -187,6 +196,8 @@ data class EditorUiState(
     val outgoingNoteLinks: List<NoteLinkInfo> = emptyList(),
     val noteBacklinks: List<NoteLinkInfo> = emptyList()
 )
+
+enum class ImageOcrStatus { IDLE, PROCESSING, READY, NO_TEXT, FAILED }
 
 object EditorSavePolicy {
     fun shouldPersist(
@@ -271,6 +282,7 @@ class EditorViewModel(
                         )
                         observeNoteLinks(initialNoteId)
                         refreshAudioAttachments(initialNoteId)
+                        refreshImageAttachments(initialNoteId)
                     }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
@@ -663,6 +675,120 @@ class EditorViewModel(
         }
     }
 
+    suspend fun addImageFromUri(context: Context, uri: Uri, fallbackMimeType: String? = null) {
+        val current = _uiState.value
+        if (current.isLoading || current.loadFailed) return
+        _uiState.value = current.copy(
+            imageOcrStatus = ImageOcrStatus.PROCESSING,
+            ocrAttachmentId = null,
+            recognizedImageText = "",
+            imageErrorMessage = null
+        )
+        try {
+            val noteId = ensureNoteSavedForAudio()
+            val resolver = context.contentResolver
+            val providerName = runCatching {
+                resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                    if (cursor.moveToFirst()) cursor.getString(0) else null
+                }
+            }.getOrNull()
+            val fileName = providerName?.takeIf(String::isNotBlank)
+                ?: uri.lastPathSegment?.substringAfterLast('/')?.takeIf(String::isNotBlank)
+                ?: "图片"
+            val mimeType = resolver.getType(uri) ?: fallbackMimeType ?: "image/jpeg"
+            val attachment = withContext(Dispatchers.IO) {
+                val input = if (uri.scheme == "file") {
+                    FileInputStream(checkNotNull(uri.path))
+                } else {
+                    resolver.openInputStream(uri) ?: error("无法读取所选图片")
+                }
+                repository.saveImageAttachment(noteId, input, fileName, mimeType)
+            }
+            refreshImageAttachments(noteId)
+            _uiState.value = _uiState.value.copy(ocrAttachmentId = attachment.id)
+            runImageOcr(context, attachment.id)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            _uiState.value = _uiState.value.copy(
+                imageOcrStatus = ImageOcrStatus.FAILED,
+                imageErrorMessage = error.message?.takeIf(String::isNotBlank) ?: "图片导入或识别失败，请重试。"
+            )
+        }
+    }
+
+    fun retryImageOcr(context: Context) {
+        val attachmentId = _uiState.value.ocrAttachmentId ?: return
+        viewModelScope.launchSafely { runImageOcr(context, attachmentId) }
+    }
+
+    private suspend fun runImageOcr(context: Context, attachmentId: String) {
+        _uiState.value = _uiState.value.copy(
+            imageOcrStatus = ImageOcrStatus.PROCESSING,
+            imageErrorMessage = null
+        )
+        try {
+            val imageFile = withContext(Dispatchers.IO) {
+                checkNotNull(repository.imageAttachmentFile(attachmentId)) { "找不到已保存的图片附件" }
+            }
+            val recognizedText = MlKitChineseImageTextRecognizer(context).recognize(imageFile)
+            val latest = _uiState.value
+            if (latest.ocrAttachmentId != attachmentId) return
+            _uiState.value = latest.copy(
+                imageOcrStatus = if (recognizedText.isBlank()) ImageOcrStatus.NO_TEXT else ImageOcrStatus.READY,
+                recognizedImageText = recognizedText,
+                imageErrorMessage = null
+            )
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            val latest = _uiState.value
+            if (latest.ocrAttachmentId == attachmentId) {
+                _uiState.value = latest.copy(
+                    imageOcrStatus = ImageOcrStatus.FAILED,
+                    imageErrorMessage = error.message?.takeIf(String::isNotBlank) ?: "识别失败，请重试。"
+                )
+            }
+        }
+    }
+
+    internal fun confirmRecognizedText(selectionStart: Int, selectionEnd: Int): OcrInsertion? {
+        val current = _uiState.value
+        if (current.imageOcrStatus != ImageOcrStatus.READY) return null
+        val insertion = insertRecognizedText(current.body, selectionStart, selectionEnd, current.recognizedImageText)
+            ?: return null
+        onBodyChanged(insertion.text, coalesceTyping = false)
+        _uiState.value = _uiState.value.copy(
+            imageOcrStatus = ImageOcrStatus.IDLE,
+            recognizedImageText = "",
+            imageErrorMessage = null
+        )
+        return insertion
+    }
+
+    suspend fun deleteImageAttachment(id: String): Boolean {
+        return try {
+            val deleted = repository.deleteImageAttachment(id)
+            val noteId = _uiState.value.noteId
+            if (deleted && noteId != null) refreshImageAttachments(noteId)
+            if (_uiState.value.ocrAttachmentId == id) {
+                _uiState.value = _uiState.value.copy(
+                    imageOcrStatus = ImageOcrStatus.IDLE,
+                    ocrAttachmentId = null,
+                    recognizedImageText = "",
+                    imageErrorMessage = null
+                )
+            }
+            if (!deleted) _uiState.value = _uiState.value.copy(imageErrorMessage = "图片附件已不存在或文件删除失败")
+            deleted
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            _uiState.value = _uiState.value.copy(imageErrorMessage = error.message ?: "无法删除图片附件")
+            false
+        }
+    }
+
     suspend fun createNoteLinkTarget(title: String): Note {
         check(flush()) { "请先保存当前笔记更改" }
         var current = _uiState.value
@@ -704,6 +830,10 @@ class EditorViewModel(
 
     private suspend fun refreshAudioAttachments(noteId: Long) {
         _uiState.value = _uiState.value.copy(audioAttachments = repository.audioAttachments(noteId))
+    }
+
+    private suspend fun refreshImageAttachments(noteId: Long) {
+        _uiState.value = _uiState.value.copy(imageAttachments = repository.imageAttachments(noteId))
     }
 
     private suspend fun ensureNoteSavedForAudio(): Long {

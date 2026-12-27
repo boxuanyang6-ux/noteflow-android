@@ -2,6 +2,7 @@ package com.ayato.notes.transfer
 
 import com.ayato.notes.data.NotesBackupNote
 import com.ayato.notes.data.NotesBackupAttachment
+import com.ayato.notes.data.NotesBackupImageAttachment
 import com.ayato.notes.data.NotesBackupSnapshot
 import com.ayato.notes.data.NotesBackupTag
 import org.json.JSONArray
@@ -13,6 +14,8 @@ import org.junit.Test
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
+import java.util.UUID
+import java.util.zip.CRC32
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 
@@ -71,6 +74,7 @@ class NoteBackupTransferTest {
         assertTrue(attachments.getBoolean("supported"))
         assertTrue(attachments.getBoolean("included"))
         assertEquals(0, manifest.getJSONArray("attachments").length())
+        assertEquals(0, manifest.getJSONArray("imageAttachments").length())
         assertTrue(manifest.getJSONArray("notes").getJSONObject(0).getString("body").contains("- [ ]"))
     }
 
@@ -80,12 +84,25 @@ class NoteBackupTransferTest {
             .put("version", 1)
             .put("attachmentCapability", JSONObject().put("status", "not_implemented").put("supported", false).put("included", false))
         manifest.remove("attachments")
+        manifest.remove("imageAttachments")
 
         val restored = NoteBackupTransfer.decodeArchive(zip("manifest.json", manifest.toString().toByteArray(StandardCharsets.UTF_8)))
 
         assertEquals(snapshot.notes, restored.notes)
         assertEquals(snapshot.tags, restored.tags)
         assertTrue(restored.attachments.isEmpty())
+        assertTrue(restored.imageAttachments.isEmpty())
+    }
+
+    @Test
+    fun old_version_two_manifest_without_image_array_remains_compatible() {
+        val manifest = JSONObject(NoteBackupTransfer.encodeManifest(snapshot))
+        manifest.remove("imageAttachments")
+
+        val restored = NoteBackupTransfer.decodeArchive(zip("manifest.json", manifest.toString().toByteArray(StandardCharsets.UTF_8)))
+
+        assertEquals(snapshot.notes, restored.notes)
+        assertTrue(restored.imageAttachments.isEmpty())
     }
 
     @Test
@@ -115,6 +132,131 @@ class NoteBackupTransferTest {
         assertEquals(attachment.createdAt, actual.createdAt)
         assertEquals(attachment.sha256, actual.sha256)
         assertTrue(audio.contentEquals(actual.bytes))
+    }
+
+    @Test
+    fun version_two_archive_round_trips_image_bytes_and_metadata() {
+        val imageBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0x11, 0x22)
+        val attachment = NotesBackupImageAttachment(
+            id = "a942b10c-3ca8-4fd3-8ca8-4232d3db458e",
+            noteId = 17,
+            fileName = "白板照片.jpg",
+            mimeType = "image/jpeg",
+            byteCount = imageBytes.size.toLong(),
+            createdAt = 1_700_000_000_777,
+            sha256 = sha256(imageBytes),
+            bytes = imageBytes
+        )
+
+        val restored = NoteBackupTransfer.decodeArchive(
+            NoteBackupTransfer.encodeArchive(snapshot.copy(imageAttachments = listOf(attachment)))
+        ).imageAttachments.single()
+
+        assertEquals(attachment.id, restored.id)
+        assertEquals(attachment.noteId, restored.noteId)
+        assertEquals(attachment.fileName, restored.fileName)
+        assertEquals(attachment.mimeType, restored.mimeType)
+        assertEquals(attachment.byteCount, restored.byteCount)
+        assertEquals(attachment.createdAt, restored.createdAt)
+        assertEquals(attachment.sha256, restored.sha256)
+        assertTrue(imageBytes.contentEquals(restored.bytes))
+    }
+
+    @Test
+    fun rejects_image_hash_signature_mismatch_and_missing_entry() {
+        val imageBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 1)
+        val attachment = NotesBackupImageAttachment(
+            id = "a942b10c-3ca8-4fd3-8ca8-4232d3db458e", noteId = 17, fileName = "photo.jpg",
+            mimeType = "image/jpeg", byteCount = imageBytes.size.toLong(), createdAt = 12,
+            sha256 = sha256(imageBytes), bytes = imageBytes
+        )
+        assertBackupFailure("SHA-256") {
+            NoteBackupTransfer.encodeArchive(snapshot.copy(imageAttachments = listOf(attachment.copy(sha256 = "0".repeat(64)))))
+        }
+        val wrongHeader = byteArrayOf(1, 2, 3, 4)
+        assertBackupFailure("MIME") {
+            NoteBackupTransfer.encodeArchive(
+                snapshot.copy(imageAttachments = listOf(attachment.copy(bytes = wrongHeader, byteCount = wrongHeader.size.toLong(), sha256 = sha256(wrongHeader))))
+            )
+        }
+        val manifest = NoteBackupTransfer.encodeManifest(snapshot.copy(imageAttachments = listOf(attachment)))
+        assertBackupFailure("缺少图片文件") {
+            NoteBackupTransfer.decodeArchive(zip("manifest.json", manifest.toByteArray(StandardCharsets.UTF_8)))
+        }
+    }
+
+    @Test
+    fun rejects_image_crc_corruption_duplicate_entries_unsafe_paths_and_oversized_images() {
+        val imageBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0x41, 0x42, 0x43)
+        val attachment = NotesBackupImageAttachment(
+            id = "a942b10c-3ca8-4fd3-8ca8-4232d3db458e", noteId = 17, fileName = "photo.jpg",
+            mimeType = "image/jpeg", byteCount = imageBytes.size.toLong(), createdAt = 12,
+            sha256 = sha256(imageBytes), bytes = imageBytes
+        )
+        val manifest = NoteBackupTransfer.encodeManifest(snapshot.copy(imageAttachments = listOf(attachment)))
+            .toByteArray(StandardCharsets.UTF_8)
+        val entryName = "image_attachments/${attachment.id}.jpg"
+        val complete = zipStored("manifest.json" to manifest, entryName to imageBytes)
+        val imageOffset = indexOfSubsequence(complete, imageBytes)
+        assertTrue(imageOffset >= 0)
+        val corrupted = complete.copyOf().also { it[imageOffset + 3] = (it[imageOffset + 3].toInt() xor 0x01).toByte() }
+        assertBackupFailure("CRC") { NoteBackupTransfer.decodeArchive(corrupted) }
+        val secondEntryName = "image_attachments/b84224fb-990f-4d17-b4a1-10e061f46d52.jpg"
+        val duplicateEntryZip = zipStored(
+            "manifest.json" to manifest,
+            entryName to imageBytes,
+            secondEntryName to imageBytes
+        )
+        assertBackupFailure("重复") {
+            NoteBackupTransfer.decodeArchive(
+                replaceAll(duplicateEntryZip, secondEntryName.toByteArray(StandardCharsets.UTF_8), entryName.toByteArray(StandardCharsets.UTF_8))
+            )
+        }
+        assertBackupFailure("不安全的文件路径") {
+            NoteBackupTransfer.decodeArchive(zipStored("manifest.json" to manifest, "../$entryName" to imageBytes))
+        }
+
+        val oversized = ByteArray(com.ayato.notes.data.ImageAttachmentFiles.MAX_ATTACHMENT_BYTES + 1).also {
+            it[0] = 0xFF.toByte()
+            it[1] = 0xD8.toByte()
+            it[2] = 0xFF.toByte()
+        }
+        assertBackupFailure("图片文件大小") {
+            NoteBackupTransfer.encodeArchive(
+                snapshot.copy(imageAttachments = listOf(attachment.copy(bytes = oversized, byteCount = oversized.size.toLong(), sha256 = sha256(oversized))))
+            )
+        }
+    }
+
+    @Test
+    fun rejects_duplicate_image_ids_even_when_entries_use_different_extensions() {
+        val jpg = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 1)
+        val png = byteArrayOf(0x89.toByte(), 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 1)
+        val id = "a942b10c-3ca8-4fd3-8ca8-4232d3db458e"
+        val jpgAttachment = NotesBackupImageAttachment(id, 17, "photo.jpg", "image/jpeg", jpg.size.toLong(), 12, sha256(jpg), jpg)
+        val pngAttachment = NotesBackupImageAttachment(id, 17, "scan.png", "image/png", png.size.toLong(), 13, sha256(png), png)
+
+        assertBackupFailure("重复的图片附件 ID") {
+            NoteBackupTransfer.encodeArchive(snapshot.copy(imageAttachments = listOf(jpgAttachment, pngAttachment)))
+        }
+    }
+
+    @Test
+    fun enforces_shared_audio_and_image_attachment_count_limit() {
+        val audioBytes = byteArrayOf(1, 2, 3)
+        val imageBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 1)
+        val audio = (0 until 101).map { index ->
+            val id = UUID.nameUUIDFromBytes("audio-$index".toByteArray()).toString()
+            NotesBackupAttachment(id, 17, "clip-$index.m4a", "audio/mp4", audioBytes.size.toLong(), 1000, 12, sha256(audioBytes), audioBytes)
+        }
+        val images = (0 until 100).map { index ->
+            val id = UUID.nameUUIDFromBytes("image-$index".toByteArray()).toString()
+            NotesBackupImageAttachment(id, 17, "photo-$index.jpg", "image/jpeg", imageBytes.size.toLong(), 13, sha256(imageBytes), imageBytes)
+        }
+
+        assertBackupFailure("合计超过") {
+            NoteBackupTransfer.encodeArchive(snapshot.copy(attachments = audio, imageAttachments = images))
+        }
     }
 
     @Test
@@ -231,6 +373,41 @@ class NoteBackupTransferTest {
         }
         output.toByteArray()
     }
+
+    private fun zipStored(vararg entries: Pair<String, ByteArray>): ByteArray = ByteArrayOutputStream().use { output ->
+        ZipOutputStream(output, StandardCharsets.UTF_8).use { archive ->
+            entries.forEach { (name, contents) ->
+                val crc = CRC32().apply { update(contents) }.value
+                val entry = ZipEntry(name).apply {
+                    method = ZipEntry.STORED
+                    size = contents.size.toLong()
+                    compressedSize = contents.size.toLong()
+                    this.crc = crc
+                }
+                archive.putNextEntry(entry)
+                archive.write(contents)
+                archive.closeEntry()
+            }
+        }
+        output.toByteArray()
+    }
+
+    private fun replaceAll(source: ByteArray, target: ByteArray, replacement: ByteArray): ByteArray {
+        require(target.size == replacement.size)
+        val result = source.copyOf()
+        var cursor = 0
+        while (true) {
+            val index = indexOfSubsequence(result, target, cursor)
+            if (index < 0) return result
+            replacement.copyInto(result, index)
+            cursor = index + replacement.size
+        }
+    }
+
+    private fun indexOfSubsequence(haystack: ByteArray, needle: ByteArray, fromIndex: Int = 0): Int =
+        (fromIndex..haystack.size - needle.size).firstOrNull { start ->
+            haystack.copyOfRange(start, start + needle.size).contentEquals(needle)
+        } ?: -1
 
     private fun u16(bytes: ByteArray, offset: Int): Int =
         (bytes[offset].toInt() and 0xFF) or ((bytes[offset + 1].toInt() and 0xFF) shl 8)

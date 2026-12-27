@@ -11,11 +11,14 @@ import android.content.pm.PackageManager
 import android.content.Intent
 import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.core.content.FileProvider
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -86,6 +89,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
@@ -163,6 +167,7 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import java.io.File
 import java.util.Locale
 
 internal enum class AppScreen { NOTES, TIMELINE, GRAPH, SEARCH, RECYCLE_BIN, TAG_MANAGER, EDITOR }
@@ -1863,6 +1868,32 @@ private fun EditorScreen(
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     val context = LocalContext.current
+    var pendingCameraPath by rememberSaveable { mutableStateOf<String?>(null) }
+    var imageCaptureError by rememberSaveable { mutableStateOf<String?>(null) }
+    val imagePickerLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri != null) scope.launch { viewModel.addImageFromUri(context, uri) }
+    }
+    val cameraCaptureLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.TakePicture()
+    ) { success ->
+        val path = pendingCameraPath
+        pendingCameraPath = null
+        val capturedFile = path?.let(::File)
+        if (success && capturedFile != null) {
+            scope.launch {
+                try {
+                    viewModel.addImageFromUri(context, Uri.fromFile(capturedFile), "image/jpeg")
+                } finally {
+                    capturedFile.delete()
+                }
+            }
+        } else {
+            capturedFile?.delete()
+            if (!success) imageCaptureError = "拍摄未完成，请重试。"
+        }
+    }
     val microphonePermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -2222,6 +2253,117 @@ private fun EditorScreen(
                                 }
                             }
                         }
+                    }
+                }
+                item {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text("图片与文字识别", style = MaterialTheme.typography.titleSmall)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            FilledTonalButton(
+                                enabled = !state.isLoading,
+                                onClick = {
+                                    imagePickerLauncher.launch(
+                                        PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                    )
+                                }
+                            ) { Text("从相册选图") }
+                            FilledTonalButton(
+                                enabled = !state.isLoading,
+                                onClick = {
+                                    val cameraIntent = Intent(MediaStore.ACTION_IMAGE_CAPTURE)
+                                    if (cameraIntent.resolveActivity(context.packageManager) == null) {
+                                        imageCaptureError = "此设备没有可用的相机应用。"
+                                    } else {
+                                        var outputFile: File? = null
+                                        try {
+                                            val directory = File(context.cacheDir, "noteflow-camera")
+                                            if (!directory.exists() && !directory.mkdirs()) error("无法创建相机临时目录")
+                                            outputFile = File.createTempFile("capture_", ".jpg", directory)
+                                            val outputUri = FileProvider.getUriForFile(
+                                                context,
+                                                "${context.packageName}.fileprovider",
+                                                outputFile
+                                            )
+                                            pendingCameraPath = outputFile.absolutePath
+                                            imageCaptureError = null
+                                            cameraCaptureLauncher.launch(outputUri)
+                                        } catch (error: Exception) {
+                                            outputFile?.delete()
+                                            pendingCameraPath = null
+                                            imageCaptureError = error.message?.takeIf(String::isNotBlank) ?: "无法启动系统相机，请重试。"
+                                        }
+                                    }
+                                }
+                            ) { Text("拍照") }
+                        }
+                        imageCaptureError?.let { Text(it, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall) }
+                        Text(
+                            "图片与识别文本不会上传；中文 OCR 在设备上处理。ML Kit SDK 可能联系 Google 获取更新/兼容信息，并发送性能/使用统计。",
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            style = MaterialTheme.typography.bodySmall
+                        )
+                        if (state.imageAttachments.isEmpty()) {
+                            Text("图片原件会保存在此设备的应用内部存储。", color = MaterialTheme.colorScheme.onSurfaceVariant, style = MaterialTheme.typography.bodySmall)
+                        } else {
+                            state.imageAttachments.forEach { attachment ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    Text(
+                                        "${attachment.fileName} · ${attachment.byteCount / 1024} KB",
+                                        modifier = Modifier.weight(1f),
+                                        style = MaterialTheme.typography.bodySmall,
+                                        maxLines = 2
+                                    )
+                                    TextButton(onClick = { scope.launch { viewModel.deleteImageAttachment(attachment.id) } }) {
+                                        Text("删除")
+                                    }
+                                }
+                            }
+                        }
+                        when (state.imageOcrStatus) {
+                            ImageOcrStatus.IDLE -> Unit
+                            ImageOcrStatus.PROCESSING -> {
+                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                Text("正在识别中文文字…", style = MaterialTheme.typography.bodySmall)
+                            }
+                            ImageOcrStatus.READY -> {
+                                Text("识别结果（确认后才会插入正文）", style = MaterialTheme.typography.labelLarge)
+                                Text(state.recognizedImageText, style = MaterialTheme.typography.bodyMedium)
+                                TextButton(
+                                    enabled = !state.isLoading,
+                                    onClick = {
+                                        val insertion = viewModel.confirmRecognizedText(
+                                            bodyFieldValue.selection.start,
+                                            bodyFieldValue.selection.end
+                                        )
+                                        if (insertion != null) {
+                                            bodyFieldValue = TextFieldValue(
+                                                insertion.text,
+                                                selection = TextRange(insertion.selectionStart, insertion.selectionEnd)
+                                            )
+                                        }
+                                    }
+                                ) { Text("确认插入到正文") }
+                            }
+                            ImageOcrStatus.NO_TEXT -> Text("没有识别到文字；原图仍作为附件保留。", style = MaterialTheme.typography.bodySmall)
+                            ImageOcrStatus.FAILED -> {
+                                Text(
+                                    state.imageErrorMessage ?: "识别失败，请重试。",
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                if (state.ocrAttachmentId != null) {
+                                    TextButton(onClick = { viewModel.retryImageOcr(context) }) { Text("重试识别") }
+                                }
+                            }
+                        }
+                        state.imageErrorMessage
+                            ?.takeIf { state.imageOcrStatus != ImageOcrStatus.FAILED }
+                            ?.let { message ->
+                                Text(message, color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodySmall)
+                            }
                     }
                 }
                 if (state.outgoingNoteLinks.isNotEmpty() || state.noteBacklinks.isNotEmpty()) {
