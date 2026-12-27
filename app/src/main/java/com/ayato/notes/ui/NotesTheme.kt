@@ -3,6 +3,7 @@ package com.ayato.notes.ui
 import android.app.Activity
 import android.content.Context
 import android.content.ContextWrapper
+import android.content.SharedPreferences
 import android.graphics.Color as AndroidColor
 import android.os.Build
 import androidx.compose.foundation.isSystemInDarkTheme
@@ -18,6 +19,38 @@ import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
 import androidx.core.view.WindowInsetsControllerCompat
+
+enum class NoteThemeMode(val preferenceValue: String, val label: String) {
+    SYSTEM("system", "跟随系统"),
+    LIGHT("light", "浅色"),
+    DARK("dark", "深色");
+
+    fun resolvesDarkTheme(systemIsDark: Boolean): Boolean = when (this) {
+        SYSTEM -> systemIsDark
+        LIGHT -> false
+        DARK -> true
+    }
+
+    companion object {
+        fun fromPreferenceValue(value: String?): NoteThemeMode =
+            entries.firstOrNull { it.preferenceValue == value } ?: SYSTEM
+    }
+}
+
+private const val THEME_PREFERENCES = "noteflow_settings"
+private const val THEME_MODE_KEY = "theme_mode"
+
+fun loadNoteThemeMode(context: Context): NoteThemeMode =
+    context.getSharedPreferences(THEME_PREFERENCES, Context.MODE_PRIVATE)
+        .getString(THEME_MODE_KEY, null)
+        .let(NoteThemeMode::fromPreferenceValue)
+
+fun saveNoteThemeMode(context: Context, mode: NoteThemeMode) {
+    context.getSharedPreferences(THEME_PREFERENCES, Context.MODE_PRIVATE)
+        .edit()
+        .putString(THEME_MODE_KEY, mode.preferenceValue)
+        .apply()
+}
 
 private val PaperLight = lightColorScheme(
     primary = Color(0xFF65558F),
@@ -45,8 +78,8 @@ private val PaperDark = darkColorScheme(
 )
 
 @Composable
-fun NoteFlowTheme(content: @Composable () -> Unit) {
-    val darkTheme = isSystemInDarkTheme()
+fun NoteFlowTheme(themeMode: NoteThemeMode = NoteThemeMode.SYSTEM, content: @Composable () -> Unit) {
+    val darkTheme = themeMode.resolvesDarkTheme(isSystemInDarkTheme())
     val context = LocalContext.current
     val colors = when {
         Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && darkTheme -> dynamicDarkColorScheme(context)

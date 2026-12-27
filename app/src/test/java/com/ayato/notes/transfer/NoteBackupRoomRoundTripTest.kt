@@ -44,7 +44,9 @@ class NoteBackupRoomRoundTripTest {
                     isPinned = true,
                     colorKey = NoteColor.TERTIARY.key,
                     tags = listOf(work, personal),
-                    customColorArgb = 0xFF4F46E5L
+                    customColorArgb = 0xFF4F46E5L,
+                    isArchived = true,
+                    contentFormat = "markdown"
                 )
             )
             val deleted = sourceRepository.upsert(
@@ -55,7 +57,8 @@ class NoteBackupRoomRoundTripTest {
                     updatedAt = 1_600_000_000_222,
                     isPinned = false,
                     colorKey = NoteColor.WARM.key,
-                    tags = listOf(personal)
+                    tags = listOf(personal),
+                    contentFormat = "plain-text"
                 )
             )
             assertTrue(sourceRepository.softDelete(requireNotNull(deleted.id)))
@@ -88,6 +91,8 @@ class NoteBackupRoomRoundTripTest {
             assertEquals(active.isPinned, restoredActive.isPinned)
             assertEquals(active.colorKey, restoredActive.colorKey)
             assertEquals(active.customColorArgb, restoredActive.customColorArgb)
+            assertEquals(active.isArchived, restoredActive.isArchived)
+            assertEquals(active.contentFormat, restoredActive.contentFormat)
             assertEquals(setOf(work.id, personal.id), restoredActive.tagIds.map { it.toLong() }.toSet())
             assertEquals(deleted.title, restoredDeleted.title)
             assertEquals(deleted.body, restoredDeleted.body)
@@ -96,6 +101,8 @@ class NoteBackupRoomRoundTripTest {
             assertEquals(deleted.isPinned, restoredDeleted.isPinned)
             assertEquals(NoteColor.WARM.key, restoredDeleted.colorKey)
             assertEquals(null, restoredDeleted.customColorArgb)
+            assertEquals(deleted.isArchived, restoredDeleted.isArchived)
+            assertEquals(deleted.contentFormat, restoredDeleted.contentFormat)
             assertTrue(restoredDeleted.isDeleted)
             assertEquals(listOf(personal.id), restoredDeleted.tagIds.map { it.toLong() })
 

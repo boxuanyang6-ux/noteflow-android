@@ -15,18 +15,25 @@ import com.ayato.notes.widgets.WidgetNavigationRequest
 
 class NotesActivity : ComponentActivity() {
     private var widgetRequest by mutableStateOf<WidgetNavigationRequest?>(null)
+    private var themeMode by mutableStateOf(NoteThemeMode.SYSTEM)
     private var nextWidgetRequestId = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         updateWidgetRequest(intent)
+        themeMode = loadNoteThemeMode(this)
         WindowCompat.setDecorFitsSystemWindows(window, false)
         val repository = (application as NotesApplication).repository
         setContent {
-            NoteFlowTheme {
+            NoteFlowTheme(themeMode) {
                 NotesRoot(
                     repository = repository,
                     widgetRequest = widgetRequest,
+                    themeMode = themeMode,
+                    onThemeModeChange = { selectedMode ->
+                        saveNoteThemeMode(this, selectedMode)
+                        themeMode = selectedMode
+                    },
                     onWidgetRequestConsumed = { requestId ->
                         if (widgetRequest?.requestId == requestId) widgetRequest = null
                     }

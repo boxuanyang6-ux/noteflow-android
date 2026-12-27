@@ -213,7 +213,9 @@ data class EditorUiState(
     val voiceErrorMessage: String? = null,
     val outgoingNoteLinks: List<NoteLinkInfo> = emptyList(),
     val noteBacklinks: List<NoteLinkInfo> = emptyList(),
-    val aiAssistant: AiAssistantUiState = AiAssistantUiState()
+    val aiAssistant: AiAssistantUiState = AiAssistantUiState(),
+    val isArchived: Boolean = false,
+    val contentFormat: String = "markdown"
 )
 
 enum class ImageOcrStatus { IDLE, PROCESSING, READY, NO_TEXT, FAILED }
@@ -308,6 +310,8 @@ class EditorViewModel(
                             isPinned = note.isPinned,
                             colorKey = note.colorKey,
                             customColorArgb = note.customColorArgb,
+                            isArchived = note.isArchived,
+                            contentFormat = note.contentFormat,
                             availableTags = _uiState.value.availableTags,
                             selectedTagIds = note.tags.mapNotNull(Tag::id).toSet(),
                             isLoading = false,
@@ -669,7 +673,9 @@ class EditorViewModel(
                         isPinned = snapshot.isPinned,
                         colorKey = snapshot.colorKey,
                         tags = snapshot.availableTags.filter { it.id in snapshot.selectedTagIds },
-                        customColorArgb = snapshot.customColorArgb
+                        customColorArgb = snapshot.customColorArgb,
+                        isArchived = snapshot.isArchived,
+                        contentFormat = snapshot.contentFormat
                     )
                 )
                 val savedId = checkNotNull(saved.id) { "Repository upsert must return a note ID" }
@@ -684,6 +690,8 @@ class EditorViewModel(
                     isPinned = saved.isPinned,
                     colorKey = saved.colorKey,
                     customColorArgb = saved.customColorArgb,
+                    isArchived = saved.isArchived,
+                    contentFormat = saved.contentFormat,
                     selectedTagIds = saved.tags.mapNotNull(Tag::id).toSet(),
                     savedVersion = maxOf(latest.savedVersion, snapshot.version),
                     saveStatus = if (latest.version == snapshot.version) SaveStatus.SAVED else SaveStatus.SAVING
@@ -715,7 +723,9 @@ class EditorViewModel(
                 isPinned = current.isPinned,
                 colorKey = current.colorKey,
                 tags = current.availableTags.filter { it.id in current.selectedTagIds },
-                customColorArgb = current.customColorArgb
+                customColorArgb = current.customColorArgb,
+                isArchived = current.isArchived,
+                contentFormat = current.contentFormat
             )
             val wasDeleted = withContext(NonCancellable) { repository.softDelete(id) }
             check(wasDeleted) { "Note is no longer active" }

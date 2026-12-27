@@ -59,7 +59,11 @@ data class NoteEntity(
     @ColumnInfo(name = "color_key", defaultValue = "0")
     val colorKey: Int = NoteColor.DEFAULT.key,
     @ColumnInfo(name = "custom_color_argb")
-    val customColorArgb: Long? = null
+    val customColorArgb: Long? = null,
+    @ColumnInfo(name = "is_archived", defaultValue = "0")
+    val isArchived: Boolean = false,
+    @ColumnInfo(name = "content_format", defaultValue = "'markdown'")
+    val contentFormat: String = "markdown"
 )
 
 @Entity(tableName = "tags", indices = [Index(value = ["name"], unique = true)])
@@ -319,6 +323,8 @@ interface NoteDao {
                 isDeleted = row.isDeleted,
                 colorKey = row.colorKey,
                 customColorArgb = row.customColorArgb,
+                isArchived = row.isArchived,
+                contentFormat = row.contentFormat,
                 tagIds = tagIdsByNote[row.id].orEmpty().map(NoteTagCrossRef::tagId)
             )
         }
@@ -436,7 +442,9 @@ interface NoteDao {
                     isPinned = sourceNote.isPinned,
                     isDeleted = sourceNote.isDeleted,
                     colorKey = sourceNote.colorKey,
-                    customColorArgb = sourceNote.customColorArgb
+                    customColorArgb = sourceNote.customColorArgb,
+                    isArchived = sourceNote.isArchived,
+                    contentFormat = sourceNote.contentFormat
                 )
             )
             if (idConflict) reassignedNoteIds++
@@ -522,7 +530,7 @@ interface NoteDao {
         """
         UPDATE notes
         SET title = :title, body = :body, updated_at = :updatedAt, color_key = :colorKey,
-            custom_color_argb = :customColorArgb
+            custom_color_argb = :customColorArgb, is_archived = :isArchived, content_format = :contentFormat
         WHERE id = :id AND is_deleted = 0
         """
     )
@@ -532,7 +540,9 @@ interface NoteDao {
         body: String,
         updatedAt: Long,
         colorKey: Int,
-        customColorArgb: Long?
+        customColorArgb: Long?,
+        isArchived: Boolean,
+        contentFormat: String
     ): Int
 
     @Transaction
@@ -559,7 +569,9 @@ interface NoteDao {
                 note.body,
                 note.updatedAt,
                 note.colorKey,
-                note.customColorArgb
+                note.customColorArgb,
+                note.isArchived,
+                note.contentFormat
             ) == 0
         ) return false
         val currentTagIds = getTagsForNote(note.id).map(TagEntity::id)
@@ -595,7 +607,7 @@ interface NoteDao {
     suspend fun emptyRecycleBin(): Int
 }
 
-@Database(entities = [NoteEntity::class, TagEntity::class, NoteTagCrossRef::class, AudioAttachmentEntity::class, NoteLinkEntity::class, ImageAttachmentEntity::class], version = 9, exportSchema = true)
+@Database(entities = [NoteEntity::class, TagEntity::class, NoteTagCrossRef::class, AudioAttachmentEntity::class, NoteLinkEntity::class, ImageAttachmentEntity::class], version = 10, exportSchema = true)
 abstract class NotesDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
 }
@@ -670,6 +682,13 @@ val MIGRATION_8_9 = object : Migration(8, 9) {
     }
 }
 
+val MIGRATION_9_10 = object : Migration(9, 10) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.executeSQL("ALTER TABLE notes ADD COLUMN is_archived INTEGER NOT NULL DEFAULT 0")
+        connection.executeSQL("ALTER TABLE notes ADD COLUMN content_format TEXT NOT NULL DEFAULT 'markdown'")
+    }
+}
+
 data class Tag(
     val id: Long? = null,
     val name: String,
@@ -685,7 +704,9 @@ data class Note(
     val isPinned: Boolean = false,
     val colorKey: Int = NoteColor.DEFAULT.key,
     val tags: List<Tag> = emptyList(),
-    val customColorArgb: Long? = null
+    val customColorArgb: Long? = null,
+    val isArchived: Boolean = false,
+    val contentFormat: String = "markdown"
 )
 
 class NoteUnavailableException(id: Long) : IllegalStateException("Note $id is no longer active")
@@ -993,7 +1014,9 @@ class RoomNotesRepository(
             body = savedBody,
             updatedAt = note.updatedAt,
             colorKey = note.colorKey,
-            customColorArgb = note.customColorArgb
+            customColorArgb = note.customColorArgb,
+            isArchived = note.isArchived,
+            contentFormat = note.contentFormat
         ).toNote(dao.getTagsForNote(noteId).map(TagEntity::toTag))
     }
 
@@ -1168,7 +1191,9 @@ private fun NoteEntity.toNote(tags: List<Tag> = emptyList()) = Note(
     isPinned = isPinned,
     colorKey = colorKey,
     tags = tags,
-    customColorArgb = customColorArgb
+    customColorArgb = customColorArgb,
+    isArchived = isArchived,
+    contentFormat = contentFormat
 )
 
 private fun Note.toEntity() = NoteEntity(
@@ -1179,13 +1204,15 @@ private fun Note.toEntity() = NoteEntity(
     createdAt = createdAt,
     isPinned = isPinned,
     colorKey = colorKey,
-    customColorArgb = customColorArgb
+    customColorArgb = customColorArgb,
+    isArchived = isArchived,
+    contentFormat = contentFormat
 )
 
 class NotesApplication : android.app.Application() {
     val repository: NotesRepository by lazy {
         val database = Room.databaseBuilder<NotesDatabase>(applicationContext, "ayato-notes.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8, MIGRATION_8_9, MIGRATION_9_10)
             .setDriver(AndroidSQLiteDriver())
             .build()
         RoomNotesRepository(database.noteDao(), File(applicationContext.filesDir, "attachments"))

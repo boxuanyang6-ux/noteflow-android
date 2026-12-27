@@ -16,7 +16,9 @@ data class NotesBackupNote(
     val isDeleted: Boolean,
     val colorKey: Int,
     val customColorArgb: Long?,
-    val tagIds: List<Long>
+    val tagIds: List<Long>,
+    val isArchived: Boolean = false,
+    val contentFormat: String = "markdown"
 )
 
 data class NotesBackupSnapshot(

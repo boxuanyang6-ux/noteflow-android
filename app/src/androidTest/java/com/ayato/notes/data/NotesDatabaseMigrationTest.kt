@@ -431,6 +431,94 @@ class NotesDatabaseMigrationTest {
         }
     }
 
+    @Test
+    fun migrationFromVersionNineAddsDefaultMetadataAndPreservesNotesAndRelationships() = runBlocking {
+        migrationTestHelper.createDatabase(9).use { connection ->
+            connection.executeSQL(
+                "INSERT INTO notes (id, title, body, updated_at, created_at, is_pinned, is_deleted, color_key, custom_color_argb) VALUES (901, 'Active', 'Keep active body', 900, 100, 1, 0, 3, 4278190335)"
+            )
+            connection.executeSQL(
+                "INSERT INTO notes (id, title, body, updated_at, created_at, is_pinned, is_deleted, color_key, custom_color_argb) VALUES (902, 'Deleted', 'Keep deleted body', 800, 200, 0, 1, 4, NULL)"
+            )
+            connection.executeSQL("INSERT INTO tags (id, name, color_argb) VALUES (77, 'Existing tag', 4284960932)")
+            connection.executeSQL("INSERT INTO note_tags (note_id, tag_id) VALUES (901, 77)")
+            connection.executeSQL("INSERT INTO note_links (source_note_id, target_note_id, target_title) VALUES (901, 902, 'Deleted')")
+            connection.executeSQL(
+                "INSERT INTO audio_attachments (id, note_id, relative_path, file_name, mime_type, byte_count, duration_ms, created_at, sha256) VALUES ('audio-v9', 901, 'audio-v9.m4a', 'clip.m4a', 'audio/mp4', 17, 1234, 300, 'sha256-audio')"
+            )
+            connection.executeSQL(
+                "INSERT INTO image_attachments (id, note_id, relative_path, file_name, mime_type, byte_count, created_at, sha256) VALUES ('image-v9', 901, 'image-v9.jpg', 'photo.jpg', 'image/jpeg', 19, 400, 'sha256-image')"
+            )
+        }
+
+        migrationTestHelper.runMigrationsAndValidate(10, listOf(MIGRATION_9_10)).use { connection ->
+            connection.prepare(
+                "SELECT id, title, body, updated_at, created_at, is_pinned, is_deleted, color_key, custom_color_argb, is_archived, content_format FROM notes ORDER BY id"
+            ).use { statement ->
+                assertTrue(statement.step())
+                assertEquals(901L, statement.getLong(0))
+                assertEquals("Active", statement.getText(1))
+                assertEquals("Keep active body", statement.getText(2))
+                assertEquals(900L, statement.getLong(3))
+                assertEquals(100L, statement.getLong(4))
+                assertTrue(statement.getBoolean(5))
+                assertFalse(statement.getBoolean(6))
+                assertEquals(3L, statement.getLong(7))
+                assertEquals(4_278_190_335L, statement.getLong(8))
+                assertFalse(statement.getBoolean(9))
+                assertEquals("markdown", statement.getText(10))
+
+                assertTrue(statement.step())
+                assertEquals(902L, statement.getLong(0))
+                assertEquals("Deleted", statement.getText(1))
+                assertEquals("Keep deleted body", statement.getText(2))
+                assertTrue(statement.getBoolean(6))
+                assertFalse(statement.getBoolean(9))
+                assertEquals("markdown", statement.getText(10))
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT note_id, tag_id FROM note_tags").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(901L, statement.getLong(0))
+                assertEquals(77L, statement.getLong(1))
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT source_note_id, target_note_id, target_title FROM note_links").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(901L, statement.getLong(0))
+                assertEquals(902L, statement.getLong(1))
+                assertEquals("Deleted", statement.getText(2))
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT id, note_id, relative_path FROM audio_attachments").use { statement ->
+                assertTrue(statement.step())
+                assertEquals("audio-v9", statement.getText(0))
+                assertEquals(901L, statement.getLong(1))
+                assertEquals("audio-v9.m4a", statement.getText(2))
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT id, note_id, relative_path FROM image_attachments").use { statement ->
+                assertTrue(statement.step())
+                assertEquals("image-v9", statement.getText(0))
+                assertEquals(901L, statement.getLong(1))
+                assertEquals("image-v9.jpg", statement.getText(2))
+                assertFalse(statement.step())
+            }
+        }
+    }
+
+    @Test
+    fun migrationFromVersionNineSupportsAnEmptyDatabase() = runBlocking {
+        migrationTestHelper.createDatabase(9).close()
+
+        migrationTestHelper.runMigrationsAndValidate(10, listOf(MIGRATION_9_10)).use { connection ->
+            connection.prepare("SELECT COUNT(*) FROM notes").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(0L, statement.getLong(0))
+            }
+        }
+    }
+
     private companion object {
         const val DATABASE_NAME = "noteflow-migration-test.db"
     }

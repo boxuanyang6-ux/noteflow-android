@@ -45,7 +45,8 @@ internal object NoteBackupTransfer {
     const val MAX_ARCHIVE_BYTES = 25 * 1024 * 1024
     const val MAX_MANIFEST_BYTES = 20 * 1024 * 1024
     private const val FORMAT_NAME = "noteflow-backup"
-    private const val FORMAT_VERSION = 2
+    private const val FORMAT_VERSION = 3
+    private const val ATTACHMENT_FORMAT_VERSION = 2
     private const val LEGACY_FORMAT_VERSION = 1
     private const val MANIFEST_ENTRY = "manifest.json"
     private const val MAX_NOTES = 20_000
@@ -225,6 +226,8 @@ internal object NoteBackupTransfer {
                         .put("isDeleted", note.isDeleted)
                         .put("colorKey", note.colorKey)
                         .put("customColorArgb", note.customColorArgb ?: JSONObject.NULL)
+                        .put("isArchived", note.isArchived)
+                        .put("contentFormat", note.contentFormat)
                         .put("tagIds", tagIds)
                 )
             }
@@ -293,14 +296,19 @@ internal object NoteBackupTransfer {
         val baseKeys = setOf("format", "version", "generatedAt", "contentFormat", "attachmentCapability", "tags", "notes")
         if (version == LEGACY_FORMAT_VERSION.toLong()) {
             requireKeys(root, baseKeys, "manifest")
-        } else if (version == FORMAT_VERSION.toLong()) {
+        } else if (version == ATTACHMENT_FORMAT_VERSION.toLong()) {
             val v2Keys = baseKeys + "attachments"
             val v2ImageKeys = v2Keys + "imageAttachments"
             if (root.keys().asSequence().toSet() !in setOf(v2Keys, v2ImageKeys)) {
                 throw NoteBackupTransferException("ZIP manifest 的字段缺失或含有当前版本不支持的字段。")
             }
+        } else if (version == FORMAT_VERSION.toLong()) {
+            val v3Keys = baseKeys + setOf("attachments", "imageAttachments")
+            if (root.keys().asSequence().toSet() != v3Keys) {
+                throw NoteBackupTransferException("ZIP manifest 的字段缺失或含有当前版本不支持的字段。")
+            }
         } else {
-            throw NoteBackupTransferException("ZIP manifest 版本 $version 不受支持；当前支持版本 1 和 $FORMAT_VERSION。")
+            throw NoteBackupTransferException("ZIP manifest 版本 $version 不受支持；当前支持版本 1、2 和 $FORMAT_VERSION。")
         }
         if (root.requiredString("format") != FORMAT_NAME) throw NoteBackupTransferException("这不是 NoteFlow ZIP 备份包。")
         if (root.requiredLong("generatedAt") <= 0L) throw NoteBackupTransferException("ZIP manifest 缺少有效的生成时间。")
@@ -339,11 +347,9 @@ internal object NoteBackupTransfer {
             repeat(notesArray.length()) { index ->
                 val item = notesArray.optJSONObject(index)
                     ?: throw NoteBackupTransferException("ZIP manifest 的第 ${index + 1} 篇笔记格式错误。")
-                requireKeys(
-                    item,
-                    setOf("id", "title", "body", "createdAt", "updatedAt", "isPinned", "isDeleted", "colorKey", "customColorArgb", "tagIds"),
-                    "note"
-                )
+                val legacyNoteKeys = setOf("id", "title", "body", "createdAt", "updatedAt", "isPinned", "isDeleted", "colorKey", "customColorArgb", "tagIds")
+                val currentNoteKeys = legacyNoteKeys + setOf("isArchived", "contentFormat")
+                requireKeys(item, if (version == FORMAT_VERSION.toLong()) currentNoteKeys else legacyNoteKeys, "note")
                 val customColorValue = item.opt("customColorArgb")
                 val customColor = if (customColorValue == JSONObject.NULL) null else item.requiredLong("customColorArgb")
                 val tagIdsArray = item.optJSONArray("tagIds")
@@ -355,7 +361,9 @@ internal object NoteBackupTransfer {
                         id = item.requiredLong("id"), title = item.requiredString("title"), body = item.requiredString("body"),
                         createdAt = item.requiredLong("createdAt"), updatedAt = item.requiredLong("updatedAt"),
                         isPinned = item.requiredBoolean("isPinned"), isDeleted = item.requiredBoolean("isDeleted"),
-                        colorKey = item.requiredInt("colorKey"), customColorArgb = customColor, tagIds = tagIds
+                        colorKey = item.requiredInt("colorKey"), customColorArgb = customColor, tagIds = tagIds,
+                        isArchived = if (version == FORMAT_VERSION.toLong()) item.requiredBoolean("isArchived") else false,
+                        contentFormat = if (version == FORMAT_VERSION.toLong()) item.requiredString("contentFormat") else "markdown"
                     )
                 )
             }
@@ -393,7 +401,7 @@ internal object NoteBackupTransfer {
                 }
             }
         }
-        val imageAttachments = if (version != FORMAT_VERSION.toLong() || !root.has("imageAttachments")) {
+        val imageAttachments = if (version < ATTACHMENT_FORMAT_VERSION.toLong() || !root.has("imageAttachments")) {
             emptyList()
         } else {
             val array = root.optJSONArray("imageAttachments")
@@ -456,6 +464,9 @@ internal object NoteBackupTransfer {
             if (!noteIds.add(note.id)) throw NoteBackupTransferException("ZIP manifest 包含重复的笔记 ID。")
             if (NoteColor.entries.none { it.key == note.colorKey }) throw NoteBackupTransferException("ZIP manifest 包含不支持的笔记颜色。")
             if (note.customColorArgb != null && note.customColorArgb !in 0xFF000000L..0xFFFFFFFFL) throw NoteBackupTransferException("ZIP manifest 包含无效的自定义笔记颜色。")
+            if (note.contentFormat.isBlank() || note.contentFormat.length > 40 || note.contentFormat.any(Char::isISOControl)) {
+                throw NoteBackupTransferException("ZIP manifest 包含无效的笔记内容格式。")
+            }
             if (note.tagIds.size > MAX_TAGS_PER_NOTE) throw NoteBackupTransferException("备份笔记关联了过多标签。")
             if (note.tagIds.size != note.tagIds.toSet().size) throw NoteBackupTransferException("ZIP manifest 的笔记标签关系包含重复项。")
             if (note.tagIds.any { it !in tagIds }) throw NoteBackupTransferException("ZIP manifest 的笔记引用了不存在的标签。")

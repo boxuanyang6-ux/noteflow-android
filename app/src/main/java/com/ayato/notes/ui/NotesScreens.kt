@@ -67,6 +67,7 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.AccountTree
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DateRange
@@ -76,6 +77,7 @@ import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.PushPin
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Sync
+import androidx.compose.material.icons.filled.Settings as SettingsIcon
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.AlertDialog
@@ -91,7 +93,10 @@ import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.NavigationBar
+import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -171,7 +176,11 @@ import kotlinx.coroutines.sync.withLock
 import java.io.File
 import java.util.Locale
 
-internal enum class AppScreen { NOTES, TIMELINE, GRAPH, SEARCH, RECYCLE_BIN, TAG_MANAGER, EDITOR }
+internal enum class AppScreen { NOTES, TIMELINE, GRAPH, SETTINGS, SEARCH, RECYCLE_BIN, TAG_MANAGER, EDITOR }
+
+internal fun shouldShowBottomNavigation(screen: AppScreen): Boolean =
+    screen == AppScreen.NOTES || screen == AppScreen.TIMELINE ||
+        screen == AppScreen.GRAPH || screen == AppScreen.SETTINGS
 
 internal data class NoteSection(val label: String, val notes: List<Note>)
 
@@ -416,7 +425,9 @@ internal fun fabExpandedForScroll(
 fun NotesRoot(
     repository: NotesRepository,
     widgetRequest: WidgetNavigationRequest? = null,
-    onWidgetRequestConsumed: (Long) -> Unit = {}
+    onWidgetRequestConsumed: (Long) -> Unit = {},
+    themeMode: NoteThemeMode = NoteThemeMode.SYSTEM,
+    onThemeModeChange: (NoteThemeMode) -> Unit = {}
 ) {
     val context = LocalContext.current
     val searchHistoryStore = remember(context) { SharedPreferencesSearchHistoryStore(context) }
@@ -710,11 +721,14 @@ fun NotesRoot(
     }
 
     Box(Modifier.fillMaxSize()) {
-        Crossfade(
-            targetState = currentScreen,
-            animationSpec = tween(durationMillis = if (motionEnabled) 160 else 0),
-            label = "NoteFlow page transition"
-        ) { screen ->
+        Column(Modifier.fillMaxSize()) {
+            Box(Modifier.weight(1f).fillMaxWidth()) {
+                Crossfade(
+                    targetState = currentScreen,
+                    modifier = Modifier.fillMaxSize(),
+                    animationSpec = tween(durationMillis = if (motionEnabled) 160 else 0),
+                    label = "NoteFlow page transition"
+                ) { screen ->
             when (screen) {
                 AppScreen.NOTES -> NotesListScreen(
                     viewModel = notesViewModel,
@@ -800,6 +814,11 @@ fun NotesRoot(
                     onBack = { currentScreen = AppScreen.NOTES }
                 )
 
+                AppScreen.SETTINGS -> SettingsScreen(
+                    themeMode = themeMode,
+                    onThemeModeChange = onThemeModeChange
+                )
+
                 AppScreen.EDITOR -> {
                     val editorKey = "editor-$editorSession"
                     val editorViewModel: EditorViewModel = viewModel(
@@ -853,14 +872,100 @@ fun NotesRoot(
                     )
                 }
             }
+                }
+            }
+
+            if (shouldShowBottomNavigation(currentScreen)) {
+                NavigationBar {
+                    NavigationBarItem(
+                        selected = currentScreen == AppScreen.NOTES,
+                        onClick = { currentScreen = AppScreen.NOTES },
+                        icon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                        label = { Text("笔记") }
+                    )
+                    NavigationBarItem(
+                        selected = currentScreen == AppScreen.TIMELINE,
+                        onClick = { currentScreen = AppScreen.TIMELINE },
+                        icon = { Icon(Icons.Default.DateRange, contentDescription = null) },
+                        label = { Text("时间轴") }
+                    )
+                    NavigationBarItem(
+                        selected = currentScreen == AppScreen.GRAPH,
+                        onClick = { currentScreen = AppScreen.GRAPH },
+                        icon = { Icon(Icons.Default.AccountTree, contentDescription = null) },
+                        label = { Text("知识图谱") }
+                    )
+                    NavigationBarItem(
+                        selected = currentScreen == AppScreen.SETTINGS,
+                        onClick = { currentScreen = AppScreen.SETTINGS },
+                        icon = { Icon(Icons.Filled.SettingsIcon, contentDescription = null) },
+                        label = { Text("设置") }
+                    )
+                }
+            }
         }
 
         SnackbarHost(
             hostState = snackbarHostState,
-            modifier = Modifier.align(Alignment.BottomCenter).navigationBarsPadding()
+            modifier = Modifier.align(Alignment.BottomCenter)
+                .navigationBarsPadding()
+                .padding(bottom = if (shouldShowBottomNavigation(currentScreen)) 80.dp else 0.dp)
         )
     }
 
+}
+
+@Composable
+private fun SettingsScreen(
+    themeMode: NoteThemeMode,
+    onThemeModeChange: (NoteThemeMode) -> Unit
+) {
+    Scaffold(
+        topBar = {
+            CenterAlignedTopAppBar(title = { Text("设置") })
+        }
+    ) { contentPadding ->
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(contentPadding)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 20.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp)
+        ) {
+            Text("外观", style = MaterialTheme.typography.titleLarge)
+            Card(
+                modifier = Modifier.fillMaxWidth(),
+                colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceContainer)
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("主题模式", style = MaterialTheme.typography.titleMedium)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        "更改后会立即应用并自动保存。",
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    NoteThemeMode.entries.forEach { mode ->
+                        val isSelected = themeMode == mode
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .semantics { selected = isSelected }
+                                .clickable(role = Role.RadioButton) { onThemeModeChange(mode) }
+                                .padding(vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            RadioButton(selected = isSelected, onClick = null)
+                            Spacer(Modifier.width(12.dp))
+                            Text(mode.label, style = MaterialTheme.typography.bodyLarge)
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable

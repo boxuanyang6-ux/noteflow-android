@@ -36,7 +36,9 @@ class NoteBackupTransferTest {
                 isDeleted = false,
                 colorKey = 3,
                 customColorArgb = 0xFF4F46E5L,
-                tagIds = listOf(3, 5)
+                tagIds = listOf(3, 5),
+                isArchived = true,
+                contentFormat = "markdown"
             ),
             NotesBackupNote(
                 id = 21,
@@ -48,7 +50,8 @@ class NoteBackupTransferTest {
                 isDeleted = true,
                 colorKey = 4,
                 customColorArgb = null,
-                tagIds = listOf(5)
+                tagIds = listOf(5),
+                contentFormat = "plain-text"
             )
         )
     )
@@ -63,12 +66,12 @@ class NoteBackupTransferTest {
     }
 
     @Test
-    fun manifest_declares_markdown_and_version_two_attachment_support() {
+    fun manifest_declares_markdown_and_version_three_note_metadata() {
         val manifest = JSONObject(NoteBackupTransfer.encodeManifest(snapshot))
         val attachments = manifest.getJSONObject("attachmentCapability")
 
         assertEquals("noteflow-backup", manifest.getString("format"))
-        assertEquals(2, manifest.getInt("version"))
+        assertEquals(3, manifest.getInt("version"))
         assertEquals("markdown", manifest.getString("contentFormat"))
         assertEquals("implemented", attachments.getString("status"))
         assertTrue(attachments.getBoolean("supported"))
@@ -76,19 +79,17 @@ class NoteBackupTransferTest {
         assertEquals(0, manifest.getJSONArray("attachments").length())
         assertEquals(0, manifest.getJSONArray("imageAttachments").length())
         assertTrue(manifest.getJSONArray("notes").getJSONObject(0).getString("body").contains("- [ ]"))
+        assertTrue(manifest.getJSONArray("notes").getJSONObject(0).getBoolean("isArchived"))
+        assertEquals("plain-text", manifest.getJSONArray("notes").getJSONObject(1).getString("contentFormat"))
     }
 
     @Test
     fun imports_legacy_version_one_manifest_without_attachments() {
-        val manifest = JSONObject(NoteBackupTransfer.encodeManifest(snapshot))
-            .put("version", 1)
-            .put("attachmentCapability", JSONObject().put("status", "not_implemented").put("supported", false).put("included", false))
-        manifest.remove("attachments")
-        manifest.remove("imageAttachments")
+        val manifest = legacyManifest(1, snapshot)
 
         val restored = NoteBackupTransfer.decodeArchive(zip("manifest.json", manifest.toString().toByteArray(StandardCharsets.UTF_8)))
 
-        assertEquals(snapshot.notes, restored.notes)
+        assertEquals(snapshot.notes.map { it.copy(isArchived = false, contentFormat = "markdown") }, restored.notes)
         assertEquals(snapshot.tags, restored.tags)
         assertTrue(restored.attachments.isEmpty())
         assertTrue(restored.imageAttachments.isEmpty())
@@ -96,17 +97,16 @@ class NoteBackupTransferTest {
 
     @Test
     fun old_version_two_manifest_without_image_array_remains_compatible() {
-        val manifest = JSONObject(NoteBackupTransfer.encodeManifest(snapshot))
-        manifest.remove("imageAttachments")
+        val manifest = legacyManifest(2, snapshot)
 
         val restored = NoteBackupTransfer.decodeArchive(zip("manifest.json", manifest.toString().toByteArray(StandardCharsets.UTF_8)))
 
-        assertEquals(snapshot.notes, restored.notes)
+        assertEquals(snapshot.notes.map { it.copy(isArchived = false, contentFormat = "markdown") }, restored.notes)
         assertTrue(restored.imageAttachments.isEmpty())
     }
 
     @Test
-    fun version_two_archive_round_trips_real_audio_bytes_and_metadata() {
+    fun version_three_archive_round_trips_real_audio_bytes_and_metadata() {
         val audio = byteArrayOf(0, 1, 2, 3, 4, 5, 0x7F)
         val attachment = NotesBackupAttachment(
             id = "7a44a990-9063-4f3e-9189-9d152d61cbef",
@@ -135,7 +135,7 @@ class NoteBackupTransferTest {
     }
 
     @Test
-    fun version_two_archive_round_trips_image_bytes_and_metadata() {
+    fun version_three_archive_round_trips_image_bytes_and_metadata() {
         val imageBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0x11, 0x22)
         val attachment = NotesBackupImageAttachment(
             id = "a942b10c-3ca8-4fd3-8ca8-4232d3db458e",
@@ -160,6 +160,33 @@ class NoteBackupTransferTest {
         assertEquals(attachment.createdAt, restored.createdAt)
         assertEquals(attachment.sha256, restored.sha256)
         assertTrue(imageBytes.contentEquals(restored.bytes))
+    }
+
+    @Test
+    fun old_version_two_archive_restores_audio_and_defaults_new_note_fields() {
+        val audio = byteArrayOf(0, 1, 2, 3, 4, 5)
+        val attachment = NotesBackupAttachment(
+            id = "7a44a990-9063-4f3e-9189-9d152d61cbef",
+            noteId = 17,
+            fileName = "现场录音.m4a",
+            mimeType = "audio/mp4",
+            byteCount = audio.size.toLong(),
+            durationMs = 12_345,
+            createdAt = 1_700_000_000_777,
+            sha256 = sha256(audio),
+            bytes = audio
+        )
+        val manifest = legacyManifest(2, snapshot.copy(attachments = listOf(attachment)))
+        val restored = NoteBackupTransfer.decodeArchive(
+            zip(
+                "manifest.json" to manifest.toString().toByteArray(StandardCharsets.UTF_8),
+                "attachments/${attachment.id}.m4a" to audio
+            )
+        )
+
+        assertEquals(snapshot.notes.map { it.copy(isArchived = false, contentFormat = "markdown") }, restored.notes)
+        assertTrue(audio.contentEquals(restored.attachments.single().bytes))
+        assertTrue(restored.imageAttachments.isEmpty())
     }
 
     @Test
@@ -347,6 +374,29 @@ class NoteBackupTransferTest {
         assertBackupFailure("不存在的标签") {
             NoteBackupTransfer.decodeArchive(zip("manifest.json", brokenRelation.toString().toByteArray(StandardCharsets.UTF_8)))
         }
+    }
+
+    private fun legacyManifest(version: Int, source: NotesBackupSnapshot): JSONObject {
+        val manifest = JSONObject(NoteBackupTransfer.encodeManifest(source)).put("version", version)
+        manifest.getJSONArray("notes").let { notes ->
+            repeat(notes.length()) { index ->
+                notes.getJSONObject(index).apply {
+                    remove("isArchived")
+                    remove("contentFormat")
+                }
+            }
+        }
+        if (version == 1) {
+            manifest.put(
+                "attachmentCapability",
+                JSONObject().put("status", "not_implemented").put("supported", false).put("included", false)
+            )
+            manifest.remove("attachments")
+            manifest.remove("imageAttachments")
+        } else {
+            manifest.remove("imageAttachments")
+        }
+        return manifest
     }
 
     private fun assertBackupFailure(message: String, block: () -> Unit) {
