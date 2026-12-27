@@ -70,11 +70,20 @@ class NotesListBehaviorTest {
             createdAt = 10L,
             colorKey = NoteColor.WARM.key
         )
-        val notes = listOf(default, secondary, warm)
+        val custom = Note(
+            id = 4L,
+            title = "Custom",
+            body = "",
+            updatedAt = 5L,
+            createdAt = 5L,
+            customColorArgb = 0xFF4F46E5L
+        )
+        val notes = listOf(default, secondary, warm, custom)
 
         assertEquals(notes, filterNotesByColor(notes, null))
         assertEquals(listOf(default), filterNotesByColor(notes, NoteColor.DEFAULT.key))
         assertEquals(listOf(secondary), filterNotesByColor(notes, NoteColor.SECONDARY.key))
+        assertEquals(listOf(custom), filterNotesByColor(notes, null, 0xFF4F46E5L))
         assertTrue(filterNotesByColor(notes, 99).isEmpty())
     }
 
@@ -100,6 +109,16 @@ class NotesListBehaviorTest {
         assertEquals("#4F46E5", formatTagColorHex(0xFF4F46E5L))
         assertNull(parseTagColorHex("#12G456"))
         assertNull(parseTagColorHex("#123"))
+    }
+
+    @Test
+    fun noteHexColorsRequireSixHexDigitsAndNormalizeToOpaqueArgb() {
+        assertEquals(0xFF4F46E5L, parseOpaqueColorHex("#4f46e5"))
+        assertEquals(0xFF4F46E5L, parseOpaqueColorHex("4F46E5"))
+        assertEquals("#4F46E5", formatOpaqueColorHex(0xFF4F46E5L))
+        assertNull(parseOpaqueColorHex("#12G456"))
+        assertNull(parseOpaqueColorHex("#123"))
+        assertNull(parseOpaqueColorHex("#FF4F46E5"))
     }
 
     @Test

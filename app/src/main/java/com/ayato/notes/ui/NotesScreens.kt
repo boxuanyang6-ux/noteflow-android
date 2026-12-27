@@ -99,6 +99,7 @@ import androidx.compose.animation.core.spring
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.semantics.Role
@@ -176,19 +177,33 @@ private fun highlightedSearchText(text: String, query: String): AnnotatedString 
     }
 }
 
-internal fun filterNotesByColor(notes: List<Note>, colorKey: Int?): List<Note> =
-    if (colorKey == null) notes else notes.filter { it.colorKey == colorKey }
+internal fun filterNotesByColor(
+    notes: List<Note>,
+    colorKey: Int?,
+    customColorArgb: Long? = null
+): List<Note> = when {
+    customColorArgb != null -> notes.filter { it.customColorArgb == customColorArgb }
+    colorKey == null -> notes
+    else -> notes.filter { it.customColorArgb == null && it.colorKey == colorKey }
+}
 
 internal fun filterNotesByTag(notes: List<Note>, tagId: Long?): List<Note> =
     if (tagId == null) notes else notes.filter { note -> note.tags.any { it.id == tagId } }
 
 internal fun parseTagColorHex(value: String): Long? {
+    return parseOpaqueColorHex(value)
+}
+
+internal fun parseOpaqueColorHex(value: String): Long? {
     val hex = value.trim().removePrefix("#")
     if (hex.length != 6 || hex.any { it.digitToIntOrNull(16) == null }) return null
     return 0xFF000000L or (hex.toLongOrNull(16) ?: return null)
 }
 
 internal fun formatTagColorHex(colorArgb: Long): String =
+    formatOpaqueColorHex(colorArgb)
+
+internal fun formatOpaqueColorHex(colorArgb: Long): String =
     String.format(Locale.ROOT, "#%06X", colorArgb and 0xFFFFFFL)
 
 private fun tagColor(colorArgb: Long): Color = Color(colorArgb.toInt())
@@ -593,12 +608,19 @@ private fun NotesListScreen(
     val notes by viewModel.notes.collectAsStateWithLifecycle()
     val tags by viewModel.tags.collectAsStateWithLifecycle()
     var selectedColorKey by rememberSaveable { mutableStateOf<Int?>(null) }
+    var selectedCustomColorArgb by rememberSaveable { mutableStateOf<Long?>(null) }
     var selectedTagId by rememberSaveable { mutableStateOf<Long?>(null) }
-    val visibleNotes = remember(notes, selectedColorKey, selectedTagId) {
-        filterNotesByTag(filterNotesByColor(notes, selectedColorKey), selectedTagId)
+    val customColors = remember(notes) { notes.mapNotNull(Note::customColorArgb).distinct().sorted() }
+    val visibleNotes = remember(notes, selectedColorKey, selectedCustomColorArgb, selectedTagId) {
+        filterNotesByTag(filterNotesByColor(notes, selectedColorKey, selectedCustomColorArgb), selectedTagId)
     }
     LaunchedEffect(tags, selectedTagId) {
         if (selectedTagId != null && tags.none { it.id == selectedTagId }) selectedTagId = null
+    }
+    LaunchedEffect(notes, selectedCustomColorArgb) {
+        if (selectedCustomColorArgb != null && notes.none { it.customColorArgb == selectedCustomColorArgb }) {
+            selectedCustomColorArgb = null
+        }
     }
     val listState = rememberLazyListState()
     var fabExpanded by remember { mutableStateOf(true) }
@@ -656,18 +678,36 @@ private fun NotesListScreen(
                 ) {
                     item(key = "all-note-colors") {
                         FilterChip(
-                            selected = selectedColorKey == null,
-                            onClick = { selectedColorKey = null },
+                            selected = selectedColorKey == null && selectedCustomColorArgb == null,
+                            onClick = { selectedColorKey = null; selectedCustomColorArgb = null },
                             label = { Text("全部") }
                         )
                     }
                     items(NoteColor.entries, key = NoteColor::key) { color ->
                         FilterChip(
-                            selected = selectedColorKey == color.key,
-                            onClick = { selectedColorKey = color.key },
+                            selected = selectedCustomColorArgb == null && selectedColorKey == color.key,
+                            onClick = { selectedColorKey = color.key; selectedCustomColorArgb = null },
                             label = { Text(color.label) },
                             modifier = Modifier.semantics {
                                 contentDescription = "按${color.label}筛选笔记"
+                            }
+                        )
+                    }
+                    items(customColors, key = { it }) { colorArgb ->
+                        FilterChip(
+                            selected = selectedCustomColorArgb == colorArgb,
+                            onClick = { selectedColorKey = null; selectedCustomColorArgb = colorArgb },
+                            label = { Text(formatOpaqueColorHex(colorArgb)) },
+                            leadingIcon = {
+                                Box(
+                                    Modifier.size(12.dp)
+                                        .background(Color(colorArgb.toInt()), CircleShape)
+                                        .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                                )
+                            },
+                            modifier = Modifier.semantics {
+                                contentDescription = "按颜色 ${formatOpaqueColorHex(colorArgb)} 筛选笔记"
+                                selected = selectedCustomColorArgb == colorArgb
                             }
                         )
                     }
@@ -728,7 +768,7 @@ private fun NotesListScreen(
             )
         }
     ) { innerPadding ->
-        if (visibleNotes.isEmpty() && selectedColorKey == null && selectedTagId == null) {
+        if (visibleNotes.isEmpty() && selectedColorKey == null && selectedCustomColorArgb == null && selectedTagId == null) {
             EmptyNotesState(
                 modifier = Modifier.fillMaxSize().padding(innerPadding),
                 onCreate = onCreate
@@ -744,7 +784,11 @@ private fun NotesListScreen(
                     style = MaterialTheme.typography.titleLarge
                 )
                 Spacer(Modifier.height(8.dp))
-                TextButton(onClick = { selectedColorKey = null; selectedTagId = null }) { Text("清除筛选") }
+                TextButton(onClick = {
+                    selectedColorKey = null
+                    selectedCustomColorArgb = null
+                    selectedTagId = null
+                }) { Text("清除筛选") }
             }
         } else {
             LazyColumn(
@@ -1094,8 +1138,8 @@ private fun DeletedNoteCard(
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(
-            containerColor = noteColorContainer(note.colorKey),
-            contentColor = noteColorForeground(note.colorKey)
+            containerColor = noteColorContainer(note.colorKey, note.customColorArgb),
+            contentColor = noteColorForeground(note.colorKey, note.customColorArgb)
         ),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
@@ -1123,7 +1167,7 @@ private fun DeletedNoteCard(
                 Text(
                     text = preview,
                     style = MaterialTheme.typography.bodyLarge,
-                    color = noteColorSecondaryForeground(note.colorKey),
+                    color = noteColorSecondaryForeground(note.colorKey, note.customColorArgb),
                     maxLines = 2
                 )
             }
@@ -1239,8 +1283,8 @@ private fun NoteCard(
         modifier = modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.extraLarge,
         colors = CardDefaults.cardColors(
-            containerColor = noteColorContainer(note.colorKey),
-            contentColor = noteColorForeground(note.colorKey)
+            containerColor = noteColorContainer(note.colorKey, note.customColorArgb),
+            contentColor = noteColorForeground(note.colorKey, note.customColorArgb)
         ),
         elevation = CardDefaults.cardElevation(defaultElevation = 1.dp)
     ) {
@@ -1297,7 +1341,7 @@ private fun NoteCard(
                     Text(
                         text = highlightedSearchText(preview, searchQuery.orEmpty()),
                         style = MaterialTheme.typography.bodyLarge,
-                        color = noteColorSecondaryForeground(note.colorKey),
+                        color = noteColorSecondaryForeground(note.colorKey, note.customColorArgb),
                         maxLines = 2
                     )
                 }
@@ -1320,7 +1364,7 @@ private fun NoteCard(
                         DateUtils.MINUTE_IN_MILLIS
                     ).toString(),
                     style = MaterialTheme.typography.labelMedium,
-                    color = noteColorSecondaryForeground(note.colorKey),
+                    color = noteColorSecondaryForeground(note.colorKey, note.customColorArgb),
                 )
             }
             Box {
@@ -1550,7 +1594,7 @@ private fun EditorScreen(
     BackHandler(onBack = onBack)
 
     Scaffold(
-        containerColor = noteColorContainer(state.colorKey),
+        containerColor = noteColorContainer(state.colorKey, state.customColorArgb),
         topBar = {
             TopAppBar(
                 navigationIcon = {
@@ -1600,10 +1644,10 @@ private fun EditorScreen(
                     Spacer(Modifier.width(4.dp))
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = noteColorContainer(state.colorKey),
-                    titleContentColor = noteColorForeground(state.colorKey),
-                    navigationIconContentColor = noteColorForeground(state.colorKey),
-                    actionIconContentColor = noteColorForeground(state.colorKey)
+                    containerColor = noteColorContainer(state.colorKey, state.customColorArgb),
+                    titleContentColor = noteColorForeground(state.colorKey, state.customColorArgb),
+                    navigationIconContentColor = noteColorForeground(state.colorKey, state.customColorArgb),
+                    actionIconContentColor = noteColorForeground(state.colorKey, state.customColorArgb)
                 )
             )
         }
@@ -1639,32 +1683,34 @@ private fun EditorScreen(
                         fontSize = 28.sp,
                         lineHeight = 36.sp,
                         fontWeight = FontWeight.SemiBold,
-                        color = noteColorForeground(state.colorKey)
+                        color = noteColorForeground(state.colorKey, state.customColorArgb)
                     ),
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
                     keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(androidx.compose.ui.focus.FocusDirection.Down) }),
-                    colors = editorTextFieldColors(state.colorKey)
+                    colors = editorTextFieldColors(state.colorKey, state.customColorArgb)
                 )
                 Spacer(Modifier.height(12.dp))
                 NoteColorPalette(
                     selectedColorKey = state.colorKey,
+                    selectedCustomColorArgb = state.customColorArgb,
                     enabled = !state.isLoading,
-                    onColorSelected = viewModel::onColorChanged
+                    onColorSelected = viewModel::onColorChanged,
+                    onCustomColorSelected = viewModel::onCustomColorChanged
                 )
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
                         text = "标签",
                         modifier = Modifier.width(44.dp),
                         style = MaterialTheme.typography.labelLarge,
-                        color = noteColorSecondaryForeground(state.colorKey)
+                        color = noteColorSecondaryForeground(state.colorKey, state.customColorArgb)
                     )
                     if (state.availableTags.isEmpty()) {
                         Text(
                             "请先在首页创建标签",
                             modifier = Modifier.heightIn(min = 48.dp).padding(vertical = 14.dp),
                             style = MaterialTheme.typography.bodySmall,
-                            color = noteColorSecondaryForeground(state.colorKey)
+                            color = noteColorSecondaryForeground(state.colorKey, state.customColorArgb)
                         )
                     } else {
                         LazyRow(
@@ -1697,7 +1743,7 @@ private fun EditorScreen(
                     }
                 }
                 Spacer(Modifier.height(8.dp))
-                HorizontalDivider(color = noteColorSecondaryForeground(state.colorKey).copy(alpha = 0.45f))
+                HorizontalDivider(color = noteColorSecondaryForeground(state.colorKey, state.customColorArgb).copy(alpha = 0.45f))
                 Spacer(Modifier.height(8.dp))
                 TextField(
                     value = state.body,
@@ -1705,14 +1751,14 @@ private fun EditorScreen(
                     modifier = Modifier.fillMaxWidth().heightIn(min = 320.dp)
                         .semantics { contentDescription = "笔记正文" },
                     enabled = !state.isLoading,
-                    placeholder = { Text("写下你的想法…", color = noteColorSecondaryForeground(state.colorKey)) },
+                    placeholder = { Text("写下你的想法…", color = noteColorSecondaryForeground(state.colorKey, state.customColorArgb)) },
                     textStyle = MaterialTheme.typography.bodyLarge.copy(
                         fontSize = 16.sp,
                         lineHeight = 24.sp,
-                        color = noteColorForeground(state.colorKey)
+                        color = noteColorForeground(state.colorKey, state.customColorArgb)
                     ),
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
-                    colors = editorTextFieldColors(state.colorKey)
+                    colors = editorTextFieldColors(state.colorKey, state.customColorArgb)
                 )
             }
         }
@@ -1749,15 +1795,19 @@ private fun SaveStatusLabel(status: SaveStatus, isLoading: Boolean, onRetry: () 
 @Composable
 private fun NoteColorPalette(
     selectedColorKey: Int,
+    selectedCustomColorArgb: Long?,
     enabled: Boolean,
-    onColorSelected: (Int) -> Unit
+    onColorSelected: (Int) -> Unit,
+    onCustomColorSelected: (Long) -> Unit
 ) {
+    var showCustomColorDialog by rememberSaveable { mutableStateOf(false) }
+    var customHex by rememberSaveable { mutableStateOf("#607D8B") }
     Row(verticalAlignment = Alignment.CenterVertically) {
         Text(
             text = "颜色",
             modifier = Modifier.width(44.dp),
             style = MaterialTheme.typography.labelLarge,
-            color = noteColorSecondaryForeground(selectedColorKey)
+            color = noteColorSecondaryForeground(selectedColorKey, selectedCustomColorArgb)
         )
         LazyRow(
             modifier = Modifier.weight(1f),
@@ -1765,7 +1815,7 @@ private fun NoteColorPalette(
             verticalAlignment = Alignment.CenterVertically
         ) {
             items(NoteColor.entries.toList(), key = NoteColor::key) { color ->
-                val isSelected = color.key == selectedColorKey
+                val isSelected = selectedCustomColorArgb == null && color.key == selectedColorKey
                 IconButton(
                     enabled = enabled,
                     onClick = { onColorSelected(color.key) },
@@ -1796,46 +1846,167 @@ private fun NoteColorPalette(
                     }
                 }
             }
+            item(key = "custom-note-color") {
+                IconButton(
+                    enabled = enabled,
+                    onClick = {
+                        customHex = selectedCustomColorArgb?.let(::formatOpaqueColorHex) ?: "#607D8B"
+                        showCustomColorDialog = true
+                    },
+                    modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        .semantics {
+                            contentDescription = selectedCustomColorArgb?.let {
+                                "自定义笔记颜色：${formatOpaqueColorHex(it)}"
+                            } ?: "选择自定义笔记颜色"
+                            selected = selectedCustomColorArgb != null
+                        }
+                ) {
+                    Box(
+                        modifier = Modifier.size(26.dp)
+                            .background(
+                                selectedCustomColorArgb?.let { Color(it.toInt()) }
+                                    ?: MaterialTheme.colorScheme.surfaceContainerLow,
+                                CircleShape
+                            )
+                            .border(
+                                width = if (selectedCustomColorArgb != null) 2.dp else 1.dp,
+                                color = if (selectedCustomColorArgb != null) MaterialTheme.colorScheme.onSurface
+                                    else MaterialTheme.colorScheme.outlineVariant,
+                                shape = CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        if (selectedCustomColorArgb == null) {
+                            Icon(
+                                Icons.Default.Add,
+                                contentDescription = null,
+                                modifier = Modifier.size(16.dp),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
         }
+    }
+
+    if (showCustomColorDialog) {
+        val parsedColor = parseOpaqueColorHex(customHex)
+        AlertDialog(
+            onDismissRequest = { showCustomColorDialog = false },
+            title = { Text("自定义笔记颜色") },
+            text = {
+                Column {
+                    val previewColor = parsedColor ?: 0xFF607D8BL
+                    OutlinedTextField(
+                        value = customHex,
+                        onValueChange = { value ->
+                            val raw = value.trim().uppercase(Locale.ROOT)
+                            val hasPrefix = raw.startsWith("#")
+                            val digits = raw.removePrefix("#")
+                                .filter { it.digitToIntOrNull(16) != null }
+                                .take(6)
+                            customHex = (if (hasPrefix) "#" else "") + digits
+                        },
+                        label = { Text("HEX 色值") },
+                        placeholder = { Text("#4F46E5") },
+                        singleLine = true,
+                        isError = parsedColor == null,
+                        supportingText = {
+                            Text(if (parsedColor == null) "请输入 6 位十六进制颜色，例如 #4F46E5" else "保存为不透明 ARGB 颜色")
+                        },
+                        leadingIcon = {
+                            Box(
+                                Modifier.size(20.dp)
+                                    .background(Color((parsedColor ?: 0xFF607D8BL).toInt()), CircleShape)
+                                    .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+                            )
+                        },
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text("预览", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(4.dp))
+                    Column(
+                        modifier = Modifier.fillMaxWidth()
+                            .background(noteColorContainer(selectedColorKey, previewColor), MaterialTheme.shapes.medium)
+                            .padding(12.dp)
+                    ) {
+                        Text(
+                            "Aa 示例标题",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = noteColorForeground(selectedColorKey, previewColor)
+                        )
+                        Text(
+                            "示例正文颜色",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = noteColorSecondaryForeground(selectedColorKey, previewColor)
+                        )
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = parsedColor != null,
+                    onClick = {
+                        parsedColor?.let(onCustomColorSelected)
+                        showCustomColorDialog = false
+                    }
+                ) { Text("应用") }
+            },
+            dismissButton = { TextButton(onClick = { showCustomColorDialog = false }) { Text("取消") } }
+        )
     }
 }
 
 @Composable
-private fun noteColorContainer(colorKey: Int): Color = when (NoteColor.fromKey(colorKey)) {
-    NoteColor.DEFAULT -> MaterialTheme.colorScheme.surfaceContainerLow
-    NoteColor.PRIMARY -> MaterialTheme.colorScheme.primaryContainer
-    NoteColor.SECONDARY -> MaterialTheme.colorScheme.secondaryContainer
-    NoteColor.TERTIARY -> MaterialTheme.colorScheme.tertiaryContainer
-    NoteColor.WARM -> MaterialTheme.colorScheme.errorContainer
+private fun noteColorContainer(colorKey: Int, customColorArgb: Long? = null): Color {
+    if (customColorArgb != null) {
+        return Color(customColorArgb.toInt()).copy(alpha = 0.16f)
+            .compositeOver(MaterialTheme.colorScheme.surfaceContainerLow)
+    }
+    return when (NoteColor.fromKey(colorKey)) {
+        NoteColor.DEFAULT -> MaterialTheme.colorScheme.surfaceContainerLow
+        NoteColor.PRIMARY -> MaterialTheme.colorScheme.primaryContainer
+        NoteColor.SECONDARY -> MaterialTheme.colorScheme.secondaryContainer
+        NoteColor.TERTIARY -> MaterialTheme.colorScheme.tertiaryContainer
+        NoteColor.WARM -> MaterialTheme.colorScheme.errorContainer
+    }
 }
 
 @Composable
-private fun noteColorForeground(colorKey: Int): Color = when (NoteColor.fromKey(colorKey)) {
-    NoteColor.DEFAULT -> MaterialTheme.colorScheme.onSurface
-    NoteColor.PRIMARY -> MaterialTheme.colorScheme.onPrimaryContainer
-    NoteColor.SECONDARY -> MaterialTheme.colorScheme.onSecondaryContainer
-    NoteColor.TERTIARY -> MaterialTheme.colorScheme.onTertiaryContainer
-    NoteColor.WARM -> MaterialTheme.colorScheme.onErrorContainer
+private fun noteColorForeground(colorKey: Int, customColorArgb: Long? = null): Color {
+    if (customColorArgb != null) return MaterialTheme.colorScheme.onSurface
+    return when (NoteColor.fromKey(colorKey)) {
+        NoteColor.DEFAULT -> MaterialTheme.colorScheme.onSurface
+        NoteColor.PRIMARY -> MaterialTheme.colorScheme.onPrimaryContainer
+        NoteColor.SECONDARY -> MaterialTheme.colorScheme.onSecondaryContainer
+        NoteColor.TERTIARY -> MaterialTheme.colorScheme.onTertiaryContainer
+        NoteColor.WARM -> MaterialTheme.colorScheme.onErrorContainer
+    }
 }
 
 @Composable
-private fun noteColorSecondaryForeground(colorKey: Int): Color = when (NoteColor.fromKey(colorKey)) {
-    NoteColor.DEFAULT -> MaterialTheme.colorScheme.onSurfaceVariant
-    NoteColor.PRIMARY -> MaterialTheme.colorScheme.onPrimaryContainer
-    NoteColor.SECONDARY -> MaterialTheme.colorScheme.onSecondaryContainer
-    NoteColor.TERTIARY -> MaterialTheme.colorScheme.onTertiaryContainer
-    NoteColor.WARM -> MaterialTheme.colorScheme.onErrorContainer
+private fun noteColorSecondaryForeground(colorKey: Int, customColorArgb: Long? = null): Color {
+    if (customColorArgb != null) return MaterialTheme.colorScheme.onSurfaceVariant
+    return when (NoteColor.fromKey(colorKey)) {
+        NoteColor.DEFAULT -> MaterialTheme.colorScheme.onSurfaceVariant
+        NoteColor.PRIMARY -> MaterialTheme.colorScheme.onPrimaryContainer
+        NoteColor.SECONDARY -> MaterialTheme.colorScheme.onSecondaryContainer
+        NoteColor.TERTIARY -> MaterialTheme.colorScheme.onTertiaryContainer
+        NoteColor.WARM -> MaterialTheme.colorScheme.onErrorContainer
+    }
 }
 
 @Composable
-private fun editorTextFieldColors(colorKey: Int) = TextFieldDefaults.colors(
+private fun editorTextFieldColors(colorKey: Int, customColorArgb: Long? = null) = TextFieldDefaults.colors(
     focusedContainerColor = Color.Transparent,
     unfocusedContainerColor = Color.Transparent,
     disabledContainerColor = Color.Transparent,
     focusedIndicatorColor = Color.Transparent,
     unfocusedIndicatorColor = Color.Transparent,
     disabledIndicatorColor = Color.Transparent,
-    focusedTextColor = noteColorForeground(colorKey),
-    unfocusedTextColor = noteColorForeground(colorKey),
-    disabledTextColor = noteColorForeground(colorKey)
+    focusedTextColor = noteColorForeground(colorKey, customColorArgb),
+    unfocusedTextColor = noteColorForeground(colorKey, customColorArgb),
+    disabledTextColor = noteColorForeground(colorKey, customColorArgb)
 )

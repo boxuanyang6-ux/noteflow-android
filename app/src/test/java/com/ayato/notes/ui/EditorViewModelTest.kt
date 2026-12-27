@@ -86,6 +86,24 @@ class EditorViewModelTest {
     }
 
     @Test
+    fun customColorIsValidatedAndSavedToAnExistingNote() = runTest(dispatcher) {
+        val original = Note(id = 45L, title = "Custom", body = "Body", updatedAt = 10L, createdAt = 5L)
+        repository.notes.value = listOf(original)
+        val editor = newEditor(initialNoteId = 45L)
+        advanceUntilIdle()
+
+        editor.onCustomColorChanged(0xFF4F46E5L)
+        editor.onCustomColorChanged(0x804F46E5L)
+        assertEquals(0xFF4F46E5L, editor.uiState.value.customColorArgb)
+        advanceTimeBy(400)
+        runCurrent()
+
+        assertEquals(0xFF4F46E5L, repository.notes.value.single().customColorArgb)
+        assertEquals(0xFF4F46E5L, editor.uiState.value.customColorArgb)
+        assertEquals(SaveStatus.SAVED, editor.uiState.value.saveStatus)
+    }
+
+    @Test
     fun selectingATagIsDebouncedAndSavedWithTheNote() = runTest(dispatcher) {
         val tag = repository.createTag("工作", 0xFF6750A4L)
         val editor = newEditor()
@@ -115,6 +133,20 @@ class EditorViewModelTest {
         assertEquals("", repository.notes.value.single().title)
         assertEquals("", repository.notes.value.single().body)
         assertEquals(NoteColor.WARM.key, repository.notes.value.single().colorKey)
+    }
+
+    @Test
+    fun selectingACustomColorPersistsAnOtherwiseBlankDraft() = runTest(dispatcher) {
+        val editor = newEditor()
+
+        editor.onCustomColorChanged(0xFF4F46E5L)
+        advanceTimeBy(400)
+        runCurrent()
+
+        assertEquals(1, repository.writeCount)
+        assertEquals("", repository.notes.value.single().title)
+        assertEquals("", repository.notes.value.single().body)
+        assertEquals(0xFF4F46E5L, repository.notes.value.single().customColorArgb)
     }
 
     @Test
@@ -221,6 +253,7 @@ class EditorViewModelTest {
         assertFalse(EditorSavePolicy.shouldPersist(null, "", "  \n"))
         assertTrue(EditorSavePolicy.shouldPersist(null, "", "", NoteColor.PRIMARY.key))
         assertTrue(EditorSavePolicy.shouldPersist(null, "", "", hasTags = true))
+        assertTrue(EditorSavePolicy.shouldPersist(null, "", "", customColorArgb = 0xFF4F46E5L))
     }
 
     @Test

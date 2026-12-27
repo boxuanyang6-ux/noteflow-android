@@ -231,6 +231,41 @@ class NotesDatabaseMigrationTest {
         }
     }
 
+    @Test
+    fun migrationFromVersionFivePreservesNotesAndAddsNullableCustomColor() = runBlocking {
+        migrationTestHelper.createDatabase(5).use { connection ->
+            connection.executeSQL(
+                """
+                INSERT INTO notes (id, title, body, updated_at, created_at, is_pinned, is_deleted, color_key)
+                VALUES (31, 'Existing custom-free note', 'Keep this content', 500, 100, 1, 0, 4)
+                """.trimIndent()
+            )
+        }
+
+        migrationTestHelper.runMigrationsAndValidate(6, listOf(MIGRATION_5_6)).use { connection ->
+            connection.prepare("SELECT id, title, color_key, custom_color_argb IS NULL FROM notes").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(31L, statement.getLong(0))
+                assertEquals("Existing custom-free note", statement.getText(1))
+                assertEquals(NoteColor.WARM.key.toLong(), statement.getLong(2))
+                assertTrue(statement.getBoolean(3))
+                assertFalse(statement.step())
+            }
+        }
+    }
+
+    @Test
+    fun migrationFromVersionFiveSupportsAnEmptyDatabase() = runBlocking {
+        migrationTestHelper.createDatabase(5).close()
+
+        migrationTestHelper.runMigrationsAndValidate(6, listOf(MIGRATION_5_6)).use { connection ->
+            connection.prepare("SELECT COUNT(*) FROM notes").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(0L, statement.getLong(0))
+            }
+        }
+    }
+
     private companion object {
         const val DATABASE_NAME = "noteflow-migration-test.db"
     }

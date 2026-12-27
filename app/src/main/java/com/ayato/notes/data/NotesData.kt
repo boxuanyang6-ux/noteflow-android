@@ -53,7 +53,9 @@ data class NoteEntity(
     @ColumnInfo(name = "is_deleted", defaultValue = "0")
     val isDeleted: Boolean = false,
     @ColumnInfo(name = "color_key", defaultValue = "0")
-    val colorKey: Int = NoteColor.DEFAULT.key
+    val colorKey: Int = NoteColor.DEFAULT.key,
+    @ColumnInfo(name = "custom_color_argb")
+    val customColorArgb: Long? = null
 )
 
 @Entity(tableName = "tags", indices = [Index(value = ["name"], unique = true)])
@@ -178,11 +180,19 @@ interface NoteDao {
     @Query(
         """
         UPDATE notes
-        SET title = :title, body = :body, updated_at = :updatedAt, color_key = :colorKey
+        SET title = :title, body = :body, updated_at = :updatedAt, color_key = :colorKey,
+            custom_color_argb = :customColorArgb
         WHERE id = :id AND is_deleted = 0
         """
     )
-    suspend fun updateActiveContent(id: Long, title: String, body: String, updatedAt: Long, colorKey: Int): Int
+    suspend fun updateActiveContent(
+        id: Long,
+        title: String,
+        body: String,
+        updatedAt: Long,
+        colorKey: Int,
+        customColorArgb: Long?
+    ): Int
 
     @Query("UPDATE notes SET is_pinned = :isPinned WHERE id = :id AND is_deleted = 0")
     suspend fun setPinned(id: Long, isPinned: Boolean): Int
@@ -205,7 +215,7 @@ interface NoteDao {
     suspend fun emptyRecycleBin(): Int
 }
 
-@Database(entities = [NoteEntity::class, TagEntity::class, NoteTagCrossRef::class], version = 5, exportSchema = true)
+@Database(entities = [NoteEntity::class, TagEntity::class, NoteTagCrossRef::class], version = 6, exportSchema = true)
 abstract class NotesDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
 }
@@ -247,6 +257,12 @@ val MIGRATION_4_5 = object : Migration(4, 5) {
     }
 }
 
+val MIGRATION_5_6 = object : Migration(5, 6) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.executeSQL("ALTER TABLE notes ADD COLUMN custom_color_argb INTEGER")
+    }
+}
+
 data class Tag(
     val id: Long? = null,
     val name: String,
@@ -261,7 +277,8 @@ data class Note(
     val createdAt: Long,
     val isPinned: Boolean = false,
     val colorKey: Int = NoteColor.DEFAULT.key,
-    val tags: List<Tag> = emptyList()
+    val tags: List<Tag> = emptyList(),
+    val customColorArgb: Long? = null
 )
 
 class NoteUnavailableException(id: Long) : IllegalStateException("Note $id is no longer active")
@@ -328,6 +345,7 @@ class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
         dao.getById(id)?.toNote(dao.getTagsForNote(id).map(TagEntity::toTag))
 
     override suspend fun upsert(note: Note): Note = pinMutex.withLock {
+        require(note.customColorArgb == null || isOpaqueArgb(note.customColorArgb)) { "无效的笔记颜色" }
         val noteId = note.id
         if (noteId == null) {
             val id = dao.insert(note.toEntity())
@@ -338,7 +356,15 @@ class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
         }
 
         val existing = dao.getById(noteId) ?: throw NoteUnavailableException(noteId)
-        if (dao.updateActiveContent(noteId, note.title, note.body, note.updatedAt, note.colorKey) == 0) {
+        if (dao.updateActiveContent(
+                noteId,
+                note.title,
+                note.body,
+                note.updatedAt,
+                note.colorKey,
+                note.customColorArgb
+            ) == 0
+        ) {
             throw NoteUnavailableException(noteId)
         }
         val requestedTagIds = resolveTagIds(note.tags)
@@ -350,7 +376,8 @@ class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
             title = note.title,
             body = note.body,
             updatedAt = note.updatedAt,
-            colorKey = note.colorKey
+            colorKey = note.colorKey,
+            customColorArgb = note.customColorArgb
         ).toNote(dao.getTagsForNote(noteId).map(TagEntity::toTag))
     }
 
@@ -470,7 +497,8 @@ private fun NoteEntity.toNote(tags: List<Tag> = emptyList()) = Note(
     createdAt = createdAt,
     isPinned = isPinned,
     colorKey = colorKey,
-    tags = tags
+    tags = tags,
+    customColorArgb = customColorArgb
 )
 
 private fun Note.toEntity() = NoteEntity(
@@ -480,13 +508,14 @@ private fun Note.toEntity() = NoteEntity(
     updatedAt = updatedAt,
     createdAt = createdAt,
     isPinned = isPinned,
-    colorKey = colorKey
+    colorKey = colorKey,
+    customColorArgb = customColorArgb
 )
 
 class NotesApplication : android.app.Application() {
     val repository: NotesRepository by lazy {
         val database = Room.databaseBuilder<NotesDatabase>(applicationContext, "ayato-notes.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
             .setDriver(AndroidSQLiteDriver())
             .build()
         RoomNotesRepository(database.noteDao())

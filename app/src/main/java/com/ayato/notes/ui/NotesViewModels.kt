@@ -167,7 +167,8 @@ data class EditorUiState(
     val savedVersion: Long = 0,
     val isLoading: Boolean = false,
     val loadFailed: Boolean = false,
-    val saveStatus: SaveStatus = SaveStatus.SAVED
+    val saveStatus: SaveStatus = SaveStatus.SAVED,
+    val customColorArgb: Long? = null
 )
 
 object EditorSavePolicy {
@@ -176,9 +177,10 @@ object EditorSavePolicy {
         title: String,
         body: String,
         colorKey: Int = NoteColor.DEFAULT.key,
-        hasTags: Boolean = false
+        hasTags: Boolean = false,
+        customColorArgb: Long? = null
     ): Boolean = noteId != null || title.isNotBlank() || body.isNotBlank() ||
-        colorKey != NoteColor.DEFAULT.key || hasTags
+        colorKey != NoteColor.DEFAULT.key || hasTags || customColorArgb != null
 }
 
 class EditorViewModel(
@@ -224,6 +226,7 @@ class EditorViewModel(
                             createdAt = note.createdAt,
                             isPinned = note.isPinned,
                             colorKey = note.colorKey,
+                            customColorArgb = note.customColorArgb,
                             availableTags = _uiState.value.availableTags,
                             selectedTagIds = note.tags.mapNotNull(Tag::id).toSet(),
                             isLoading = false,
@@ -257,9 +260,24 @@ class EditorViewModel(
         if (_uiState.value.isLoading || _uiState.value.loadFailed) return
         if (NoteColor.fromKey(colorKey).key != colorKey) return
         val current = _uiState.value
-        if (current.colorKey == colorKey) return
+        if (current.colorKey == colorKey && current.customColorArgb == null) return
         _uiState.value = current.copy(
             colorKey = colorKey,
+            customColorArgb = null,
+            version = current.version + 1,
+            saveStatus = SaveStatus.SAVING
+        )
+        scheduleSave()
+    }
+
+    fun onCustomColorChanged(colorArgb: Long) {
+        if (_uiState.value.isLoading || _uiState.value.loadFailed) return
+        if (colorArgb !in 0xFF000000L..0xFFFFFFFFL) return
+        val current = _uiState.value
+        if (current.customColorArgb == colorArgb) return
+        _uiState.value = current.copy(
+            colorKey = NoteColor.DEFAULT.key,
+            customColorArgb = colorArgb,
             version = current.version + 1,
             saveStatus = SaveStatus.SAVING
         )
@@ -345,7 +363,8 @@ class EditorViewModel(
                 snapshot.title,
                 snapshot.body,
                 snapshot.colorKey,
-                snapshot.selectedTagIds.isNotEmpty()
+                snapshot.selectedTagIds.isNotEmpty(),
+                snapshot.customColorArgb
             )
         ) {
             _uiState.value = snapshot.copy(savedVersion = snapshot.version, saveStatus = SaveStatus.SAVED)
@@ -365,7 +384,8 @@ class EditorViewModel(
                         createdAt = snapshot.createdAt,
                         isPinned = snapshot.isPinned,
                         colorKey = snapshot.colorKey,
-                        tags = snapshot.availableTags.filter { it.id in snapshot.selectedTagIds }
+                        tags = snapshot.availableTags.filter { it.id in snapshot.selectedTagIds },
+                        customColorArgb = snapshot.customColorArgb
                     )
                 )
                 val savedId = checkNotNull(saved.id) { "Repository upsert must return a note ID" }
@@ -376,6 +396,7 @@ class EditorViewModel(
                     createdAt = saved.createdAt,
                     isPinned = saved.isPinned,
                     colorKey = saved.colorKey,
+                    customColorArgb = saved.customColorArgb,
                     selectedTagIds = saved.tags.mapNotNull(Tag::id).toSet(),
                     savedVersion = maxOf(_uiState.value.savedVersion, snapshot.version),
                     saveStatus = if (_uiState.value.version == snapshot.version) SaveStatus.SAVED else SaveStatus.SAVING
@@ -406,7 +427,8 @@ class EditorViewModel(
                 createdAt = current.createdAt,
                 isPinned = current.isPinned,
                 colorKey = current.colorKey,
-                tags = current.availableTags.filter { it.id in current.selectedTagIds }
+                tags = current.availableTags.filter { it.id in current.selectedTagIds },
+                customColorArgb = current.customColorArgb
             )
             val wasDeleted = withContext(NonCancellable) { repository.softDelete(id) }
             check(wasDeleted) { "Note is no longer active" }

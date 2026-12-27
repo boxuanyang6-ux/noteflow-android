@@ -99,18 +99,40 @@ class NotesRepositoryTest {
                 body = "Keep this note",
                 updatedAt = 30,
                 createdAt = 10,
-                colorKey = NoteColor.PRIMARY.key
+                colorKey = NoteColor.PRIMARY.key,
+                customColorArgb = 0xFF4F46E5L
             )
         )
         assertEquals(NoteColor.PRIMARY.key, inserted.colorKey)
+        assertEquals(0xFF4F46E5L, inserted.customColorArgb)
 
         val updated = repository.upsert(
-            inserted.copy(body = "Updated", colorKey = NoteColor.WARM.key)
+            inserted.copy(body = "Updated", colorKey = NoteColor.WARM.key, customColorArgb = 0xFFFFCA28L)
         )
 
         assertEquals(NoteColor.WARM.key, updated.colorKey)
+        assertEquals(0xFFFFCA28L, updated.customColorArgb)
         assertEquals(NoteColor.WARM.key, repository.getById(requireNotNull(inserted.id))?.colorKey)
-        assertEquals(NoteColor.WARM.key, repository.observeAll().first().single().colorKey)
+        assertEquals(0xFFFFCA28L, repository.getById(requireNotNull(inserted.id))?.customColorArgb)
+        assertEquals(0xFFFFCA28L, repository.observeAll().first().single().customColorArgb)
+    }
+
+    @Test
+    fun repositoryRejectsTransparentCustomNoteColors() = runBlocking {
+        val result = runCatching {
+            repository.upsert(
+                Note(
+                    title = "Invalid color",
+                    body = "",
+                    updatedAt = 30,
+                    createdAt = 10,
+                    customColorArgb = 0x804F46E5L
+                )
+            )
+        }
+
+        assertTrue(result.isFailure)
+        assertTrue(repository.observeAll().first().isEmpty())
     }
 
     @Test
