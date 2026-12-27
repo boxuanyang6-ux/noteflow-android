@@ -1,5 +1,7 @@
 package com.ayato.notes.ui
 
+import com.ayato.notes.widgets.NoteWidgetIntent
+import com.ayato.notes.widgets.WidgetNavigationRequest
 import android.animation.ValueAnimator
 import android.content.ClipData
 import android.content.ClipboardManager
@@ -371,7 +373,11 @@ internal fun fabExpandedForScroll(
 }
 
 @Composable
-fun NotesRoot(repository: NotesRepository) {
+fun NotesRoot(
+    repository: NotesRepository,
+    widgetRequest: WidgetNavigationRequest? = null,
+    onWidgetRequestConsumed: (Long) -> Unit = {}
+) {
     val context = LocalContext.current
     val searchHistoryStore = remember(context) { SharedPreferencesSearchHistoryStore(context) }
     val notesViewModel: NotesViewModel = viewModel(
@@ -386,6 +392,24 @@ fun NotesRoot(repository: NotesRepository) {
     val scope = rememberCoroutineScope()
     val pinSnackbarController = remember(scope, snackbarHostState) {
         PinSnackbarController(scope, snackbarHostState)
+    }
+    LaunchedEffect(widgetRequest) {
+        val request = widgetRequest ?: return@LaunchedEffect
+        when (request.action) {
+            NoteWidgetIntent.ACTION_CREATE_NOTE -> {
+                editorOrigin = AppScreen.NOTES
+                selectedNoteId = null
+                editorSession += 1
+                currentScreen = AppScreen.EDITOR
+            }
+            NoteWidgetIntent.ACTION_OPEN_NOTE -> request.noteId?.let { noteId ->
+                editorOrigin = AppScreen.NOTES
+                selectedNoteId = noteId
+                editorSession += 1
+                currentScreen = AppScreen.EDITOR
+            }
+        }
+        onWidgetRequestConsumed(request.requestId)
     }
     var motionEnabled by remember(context) { mutableStateOf(readAnimatorMotionEnabled(context)) }
     val lifecycleOwner = LocalLifecycleOwner.current

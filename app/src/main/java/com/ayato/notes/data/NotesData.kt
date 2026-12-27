@@ -103,6 +103,12 @@ interface NoteDao {
     @Query("SELECT * FROM notes WHERE is_deleted = 0 ORDER BY is_pinned DESC, updated_at DESC, id DESC")
     fun observeAll(): Flow<List<NoteEntity>>
 
+    @Query("SELECT * FROM notes WHERE is_deleted = 0 ORDER BY updated_at DESC, id DESC LIMIT :limit")
+    fun observeRecentlyUpdated(limit: Int): Flow<List<NoteEntity>>
+
+    @Query("SELECT * FROM notes WHERE is_deleted = 0 AND (body LIKE '%[ ]%' OR body LIKE '%[x]%' OR body LIKE '%[X]%') ORDER BY updated_at DESC, id DESC LIMIT :limit")
+    fun observeChecklistNotes(limit: Int): Flow<List<NoteEntity>>
+
     @Query(
         """
         SELECT * FROM notes
@@ -298,6 +304,18 @@ sealed interface PinChangeResult {
 
 interface NotesRepository {
     fun observeAll(): Flow<List<Note>>
+    fun observeRecentlyUpdated(limit: Int): Flow<List<Note>> = observeAll().map { notes ->
+        notes.sortedWith(
+            compareByDescending<Note> { it.updatedAt }.thenByDescending { it.id ?: Long.MIN_VALUE }
+        ).take(limit.coerceAtLeast(0))
+    }
+    fun observeChecklistNotes(limit: Int): Flow<List<Note>> = observeAll().map { notes ->
+        notes.filter { note ->
+            note.body.contains("[ ]") || note.body.contains("[x]", ignoreCase = true)
+        }.sortedWith(
+            compareByDescending<Note> { it.updatedAt }.thenByDescending { it.id ?: Long.MIN_VALUE }
+        ).take(limit.coerceAtLeast(0))
+    }
     fun observeDeleted(): Flow<List<Note>>
     fun observeTags(): Flow<List<Tag>>
     fun search(term: String): Flow<List<Note>>
@@ -323,6 +341,12 @@ class RoomNotesRepository(private val dao: NoteDao) : NotesRepository {
         combine(dao.observeAll(), dao.observeTagAssignments()) { rows, assignments ->
             rows.withTags(assignments)
         }
+
+    override fun observeRecentlyUpdated(limit: Int): Flow<List<Note>> =
+        dao.observeRecentlyUpdated(limit.coerceAtLeast(0)).map { rows -> rows.map(NoteEntity::toNote) }
+
+    override fun observeChecklistNotes(limit: Int): Flow<List<Note>> =
+        dao.observeChecklistNotes(limit.coerceAtLeast(0)).map { rows -> rows.map(NoteEntity::toNote) }
 
     override fun observeDeleted(): Flow<List<Note>> =
         combine(dao.observeDeleted(), dao.observeTagAssignments()) { rows, assignments ->

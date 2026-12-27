@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_quick_create_name">快速新建笔记</string>
+    <string name="widget_quick_create_description">点按桌面小组件立即开始写笔记。</string>
+    <string name="widget_recent_notes_name">最近笔记</string>
+    <string name="widget_recent_notes_description">查看并打开最近更新的笔记。</string>
+    <string name="widget_todo_name">待办事项</string>
+    <string name="widget_todo_description">查看笔记中的待办，并可直接勾选完成。</string>
+</resources>
