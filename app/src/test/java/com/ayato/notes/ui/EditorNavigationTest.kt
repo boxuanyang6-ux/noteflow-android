@@ -15,6 +15,11 @@ class EditorNavigationTest {
     }
 
     @Test
+    fun returningFromAnEditorOpenedFromTimelineReturnsToTimeline() {
+        assertEquals(AppScreen.TIMELINE, editorBackTarget(AppScreen.TIMELINE))
+    }
+
+    @Test
     fun searchOriginUsesSearchResultsBackLabel() {
         assertEquals("返回搜索结果", editorBackLabel(AppScreen.SEARCH))
     }
@@ -22,5 +27,10 @@ class EditorNavigationTest {
     @Test
     fun listOriginUsesNotesListBackLabel() {
         assertEquals("返回笔记列表", editorBackLabel(AppScreen.NOTES))
+    }
+
+    @Test
+    fun timelineOriginUsesTimelineBackLabel() {
+        assertEquals("返回时间轴", editorBackLabel(AppScreen.TIMELINE))
     }
 }

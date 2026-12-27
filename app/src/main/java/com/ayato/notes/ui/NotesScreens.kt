@@ -64,6 +64,7 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.DateRange
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.MoreVert
@@ -161,7 +162,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 
-internal enum class AppScreen { NOTES, SEARCH, RECYCLE_BIN, TAG_MANAGER, EDITOR }
+internal enum class AppScreen { NOTES, TIMELINE, SEARCH, RECYCLE_BIN, TAG_MANAGER, EDITOR }
 
 internal data class NoteSection(val label: String, val notes: List<Note>)
 
@@ -240,11 +241,17 @@ private fun tagColorForeground(colorArgb: Long): Color {
     return if (brightness > 0.58f) Color(0xFF202124) else color
 }
 
-internal fun editorBackTarget(origin: AppScreen): AppScreen =
-    if (origin == AppScreen.SEARCH) AppScreen.SEARCH else AppScreen.NOTES
+internal fun editorBackTarget(origin: AppScreen): AppScreen = when (origin) {
+    AppScreen.SEARCH -> AppScreen.SEARCH
+    AppScreen.TIMELINE -> AppScreen.TIMELINE
+    else -> AppScreen.NOTES
+}
 
-internal fun editorBackLabel(origin: AppScreen): String =
-    if (origin == AppScreen.SEARCH) "返回搜索结果" else "返回笔记列表"
+internal fun editorBackLabel(origin: AppScreen): String = when (origin) {
+    AppScreen.SEARCH -> "返回搜索结果"
+    AppScreen.TIMELINE -> "返回时间轴"
+    else -> "返回笔记列表"
+}
 
 internal fun noteOverflowLabel(title: String): String =
     "${title.ifBlank { "无标题笔记" }} 的笔记操作"
@@ -669,6 +676,7 @@ fun NotesRoot(
                         )
                     },
                     onSearch = { currentScreen = AppScreen.SEARCH },
+                    onOpenTimeline = { currentScreen = AppScreen.TIMELINE },
                     onOpenTrash = { currentScreen = AppScreen.RECYCLE_BIN },
                     onManageTags = { currentScreen = AppScreen.TAG_MANAGER },
                     onCreate = {
@@ -685,6 +693,17 @@ fun NotesRoot(
                     },
                     onDeleteNote = onDeleteFromList,
                     onSetPinned = onSetPinnedFromList
+                )
+
+                AppScreen.TIMELINE -> TimelineScreen(
+                    viewModel = notesViewModel,
+                    onBack = { currentScreen = AppScreen.NOTES },
+                    onOpenNote = { id ->
+                        editorOrigin = AppScreen.TIMELINE
+                        selectedNoteId = id
+                        editorSession += 1
+                        currentScreen = AppScreen.EDITOR
+                    }
                 )
 
                 AppScreen.SEARCH -> SearchScreen(
@@ -768,6 +787,7 @@ private fun NotesListScreen(
     onExportBackup: () -> Unit,
     onRestoreBackup: () -> Unit,
     onSearch: () -> Unit,
+    onOpenTimeline: () -> Unit,
     onOpenTrash: () -> Unit,
     onManageTags: () -> Unit,
     onCreate: () -> Unit,
@@ -856,6 +876,13 @@ private fun NotesListScreen(
                                 .semantics { contentDescription = "管理标签" }
                         ) {
                             Icon(Icons.Default.Edit, contentDescription = null)
+                        }
+                        IconButton(
+                            onClick = onOpenTimeline,
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                                .semantics { contentDescription = "打开时间轴" }
+                        ) {
+                            Icon(Icons.Default.DateRange, contentDescription = null)
                         }
                         IconButton(
                             onClick = onSearch,
