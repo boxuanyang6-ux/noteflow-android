@@ -1,7 +1,10 @@
 package com.ayato.notes.ui
 
 import android.animation.ValueAnimator
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.provider.Settings
 import android.text.format.DateUtils
@@ -22,6 +25,8 @@ import androidx.compose.animation.shrinkHorizontally
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -103,19 +108,24 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.compositeOver
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.TextFieldValue
+import androidx.compose.ui.text.TextRange
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -1665,110 +1675,213 @@ private fun EditorScreen(
             }
         } else {
             val focusManager = LocalFocusManager.current
-            val checklistEntries = remember(state.body) { ChecklistText.entries(state.body) }
-            Column(
-                modifier = Modifier.fillMaxSize()
-                    .padding(innerPadding)
-                    .imePadding()
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 22.dp)
-                    .padding(top = 8.dp, bottom = 28.dp)
-            ) {
-                TextField(
-                    value = state.title,
-                    onValueChange = viewModel::onTitleChanged,
-                    modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 58.dp)
-                        .semantics { contentDescription = "笔记标题" },
-                    enabled = !state.isLoading,
-                    placeholder = { Text("标题", style = MaterialTheme.typography.headlineMedium.copy(fontSize = 28.sp)) },
-                    textStyle = MaterialTheme.typography.headlineMedium.copy(
-                        fontSize = 28.sp,
-                        lineHeight = 36.sp,
-                        fontWeight = FontWeight.SemiBold,
-                        color = noteColorForeground(state.colorKey, state.customColorArgb)
-                    ),
-                    singleLine = true,
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
-                    keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(androidx.compose.ui.focus.FocusDirection.Down) }),
-                    colors = editorTextFieldColors(state.colorKey, state.customColorArgb)
-                )
-                Spacer(Modifier.height(12.dp))
-                NoteColorPalette(
-                    selectedColorKey = state.colorKey,
-                    selectedCustomColorArgb = state.customColorArgb,
-                    enabled = !state.isLoading,
-                    onColorSelected = viewModel::onColorChanged,
-                    onCustomColorSelected = viewModel::onCustomColorChanged
-                )
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Text(
-                        text = "标签",
-                        modifier = Modifier.width(44.dp),
-                        style = MaterialTheme.typography.labelLarge,
-                        color = noteColorSecondaryForeground(state.colorKey, state.customColorArgb)
+            val context = LocalContext.current
+            var previewMode by rememberSaveable(state.noteId) { mutableStateOf(false) }
+            var showChecklist by rememberSaveable(state.noteId) { mutableStateOf(false) }
+            var bodyFieldValue by remember(state.noteId) { mutableStateOf(TextFieldValue(state.body)) }
+            LaunchedEffect(state.body) {
+                if (bodyFieldValue.text != state.body) {
+                    val selection = bodyFieldValue.selection
+                    bodyFieldValue = TextFieldValue(
+                        text = state.body,
+                        selection = TextRange(
+                            selection.start.coerceIn(0, state.body.length),
+                            selection.end.coerceIn(0, state.body.length)
+                        )
                     )
-                    if (state.availableTags.isEmpty()) {
+                }
+            }
+            val checklistEntries = if (showChecklist && !previewMode) {
+                remember(state.body) { ChecklistText.entries(state.body) }
+            } else emptyList()
+            val previewBlocks = if (previewMode) {
+                remember(state.body) { MarkdownDocumentParser.parse(state.body) }
+            } else emptyList()
+
+            fun applyEdit(edit: MarkdownEditResult) {
+                bodyFieldValue = TextFieldValue(
+                    edit.text,
+                    selection = TextRange(edit.selectionStart, edit.selectionEnd)
+                )
+                viewModel.applyBodyEdit(edit)
+            }
+
+            fun format(action: (String, Int, Int) -> MarkdownEditResult) {
+                val selection = bodyFieldValue.selection
+                applyEdit(action(bodyFieldValue.text, selection.start, selection.end))
+            }
+
+            fun insertChecklistItem() {
+                val current = bodyFieldValue.text
+                val updated = ChecklistText.appendItem(current)
+                applyEdit(MarkdownEditResult(updated, updated.length, updated.length))
+            }
+
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().padding(innerPadding).imePadding(),
+                contentPadding = PaddingValues(start = 22.dp, end = 22.dp, top = 8.dp, bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                item {
+                    TextField(
+                        value = state.title,
+                        onValueChange = viewModel::onTitleChanged,
+                        modifier = Modifier.fillMaxWidth().defaultMinSize(minHeight = 58.dp)
+                            .semantics { contentDescription = "笔记标题" },
+                        enabled = !state.isLoading,
+                        placeholder = { Text("标题", style = MaterialTheme.typography.headlineMedium.copy(fontSize = 28.sp)) },
+                        textStyle = MaterialTheme.typography.headlineMedium.copy(
+                            fontSize = 28.sp,
+                            lineHeight = 36.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = noteColorForeground(state.colorKey, state.customColorArgb)
+                        ),
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Next),
+                        keyboardActions = KeyboardActions(onNext = { focusManager.moveFocus(androidx.compose.ui.focus.FocusDirection.Down) }),
+                        colors = editorTextFieldColors(state.colorKey, state.customColorArgb)
+                    )
+                }
+                item {
+                    NoteColorPalette(
+                        selectedColorKey = state.colorKey,
+                        selectedCustomColorArgb = state.customColorArgb,
+                        enabled = !state.isLoading,
+                        onColorSelected = viewModel::onColorChanged,
+                        onCustomColorSelected = viewModel::onCustomColorChanged
+                    )
+                }
+                item {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
                         Text(
-                            "请先在首页创建标签",
-                            modifier = Modifier.heightIn(min = 48.dp).padding(vertical = 14.dp),
-                            style = MaterialTheme.typography.bodySmall,
+                            text = "标签",
+                            modifier = Modifier.width(44.dp),
+                            style = MaterialTheme.typography.labelLarge,
                             color = noteColorSecondaryForeground(state.colorKey, state.customColorArgb)
                         )
-                    } else {
-                        LazyRow(
-                            modifier = Modifier.weight(1f),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            items(state.availableTags, key = { it.id ?: it.name }) { tag ->
-                                val tagId = tag.id
-                                val isSelected = tagId != null && tagId in state.selectedTagIds
-                                FilterChip(
-                                    selected = isSelected,
-                                    onClick = { tagId?.let(viewModel::onTagToggled) },
-                                    enabled = !state.isLoading,
-                                    label = { Text(tag.name) },
-                                    leadingIcon = {
-                                        Box(
-                                            Modifier.size(10.dp)
-                                                .background(tagColor(tag.colorArgb), CircleShape)
-                                                .border(1.dp, tagColorForeground(tag.colorArgb), CircleShape)
-                                        )
-                                    },
-                                    modifier = Modifier.semantics {
-                                        contentDescription = "${if (isSelected) "移除" else "添加"}标签${tag.name}"
-                                        selected = isSelected
-                                    }
-                                )
+                        if (state.availableTags.isEmpty()) {
+                            Text(
+                                "请先在首页创建标签",
+                                modifier = Modifier.heightIn(min = 48.dp).padding(vertical = 14.dp),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = noteColorSecondaryForeground(state.colorKey, state.customColorArgb)
+                            )
+                        } else {
+                            LazyRow(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                items(state.availableTags, key = { it.id ?: it.name }) { tag ->
+                                    val tagId = tag.id
+                                    val isSelected = tagId != null && tagId in state.selectedTagIds
+                                    FilterChip(
+                                        selected = isSelected,
+                                        onClick = { tagId?.let(viewModel::onTagToggled) },
+                                        enabled = !state.isLoading,
+                                        label = { Text(tag.name) },
+                                        leadingIcon = {
+                                            Box(
+                                                Modifier.size(10.dp)
+                                                    .background(tagColor(tag.colorArgb), CircleShape)
+                                                    .border(1.dp, tagColorForeground(tag.colorArgb), CircleShape)
+                                            )
+                                        },
+                                        modifier = Modifier.semantics {
+                                            contentDescription = "${if (isSelected) "移除" else "添加"}标签${tag.name}"
+                                            selected = isSelected
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
                 }
-                Spacer(Modifier.height(8.dp))
-                HorizontalDivider(color = noteColorSecondaryForeground(state.colorKey, state.customColorArgb).copy(alpha = 0.45f))
-                Spacer(Modifier.height(8.dp))
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        "任务清单",
-                        modifier = Modifier.weight(1f),
-                        style = MaterialTheme.typography.titleSmall,
-                        color = noteColorForeground(state.colorKey, state.customColorArgb)
-                    )
-                    FilledTonalButton(
-                        onClick = viewModel::onChecklistItemInserted,
-                        enabled = !state.isLoading
+                item {
+                    HorizontalDivider(color = noteColorSecondaryForeground(state.colorKey, state.customColorArgb).copy(alpha = 0.45f))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically
                     ) {
-                        Icon(Icons.Default.Add, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("添加清单项")
+                        Text(
+                            if (previewMode) "Markdown 预览" else "Markdown 正文",
+                            modifier = Modifier.weight(1f),
+                            style = MaterialTheme.typography.titleSmall,
+                            color = noteColorForeground(state.colorKey, state.customColorArgb)
+                        )
+                        TextButton(onClick = { previewMode = !previewMode }) {
+                            Text(if (previewMode) "继续编辑" else "预览")
+                        }
                     }
                 }
-                if (checklistEntries.isNotEmpty()) {
-                    Column(modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
-                        checklistEntries.forEach { entry ->
+                item {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        @Composable
+                        fun Tool(label: String, enabled: Boolean = true, onClick: () -> Unit) {
+                            TextButton(onClick = onClick, enabled = enabled && !state.isLoading) { Text(label) }
+                        }
+                        Tool("H1") { format { text, start, end -> MarkdownEditorActions.heading(text, start, end, 1) } }
+                        Tool("H2") { format { text, start, end -> MarkdownEditorActions.heading(text, start, end, 2) } }
+                        Tool("H3") { format { text, start, end -> MarkdownEditorActions.heading(text, start, end, 3) } }
+                        Tool("H4") { format { text, start, end -> MarkdownEditorActions.heading(text, start, end, 4) } }
+                        Tool("H5") { format { text, start, end -> MarkdownEditorActions.heading(text, start, end, 5) } }
+                        Tool("H6") { format { text, start, end -> MarkdownEditorActions.heading(text, start, end, 6) } }
+                        Tool("粗体") { format(MarkdownEditorActions::bold) }
+                        Tool("斜体") { format(MarkdownEditorActions::italic) }
+                        Tool("删除线") { format(MarkdownEditorActions::strikethrough) }
+                        Tool("引用") { format(MarkdownEditorActions::quote) }
+                        Tool("无序列表") { format(MarkdownEditorActions::unorderedList) }
+                        Tool("有序列表") { format(MarkdownEditorActions::orderedList) }
+                        Tool("代码块") { format(MarkdownEditorActions::codeBlock) }
+                        Tool("链接") { format(MarkdownEditorActions::link) }
+                        Tool("任务") { insertChecklistItem() }
+                        Tool("撤销", state.canUndoBody) { if (viewModel.undoBody()) Unit }
+                        Tool("恢复", state.canRedoBody) { if (viewModel.redoBody()) Unit }
+                        Tool("复制") {
+                            val copied = noteShareText(state.title, bodyFieldValue.text)
+                            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                            clipboard.setPrimaryClip(ClipData.newPlainText("NoteFlow 笔记", copied))
+                        }
+                        Tool("分享") {
+                            val shared = noteShareText(state.title, bodyFieldValue.text)
+                            val sendIntent = Intent(Intent.ACTION_SEND).apply {
+                                type = "text/plain"
+                                putExtra(Intent.EXTRA_TEXT, shared)
+                            }
+                            context.startActivity(Intent.createChooser(sendIntent, "分享笔记"))
+                        }
+                    }
+                }
+                if (!previewMode) {
+                    item {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                "任务清单",
+                                modifier = Modifier.weight(1f),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = noteColorForeground(state.colorKey, state.customColorArgb)
+                            )
+                            TextButton(onClick = { showChecklist = !showChecklist }) {
+                                Text(if (showChecklist) "收起" else "查看任务")
+                            }
+                            FilledTonalButton(
+                                onClick = { insertChecklistItem(); showChecklist = true },
+                                enabled = !state.isLoading
+                            ) {
+                                Icon(Icons.Default.Add, contentDescription = null)
+                                Spacer(Modifier.width(6.dp))
+                                Text("添加")
+                            }
+                        }
+                    }
+                    if (showChecklist) {
+                        items(checklistEntries, key = { "task-${it.lineIndex}" }) { entry ->
                             val label = entry.text.ifBlank { "新任务" }
                             Row(
                                 modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -1791,26 +1904,138 @@ private fun EditorScreen(
                             }
                         }
                     }
+                    item {
+                        TextField(
+                            value = bodyFieldValue,
+                            onValueChange = { updated ->
+                                bodyFieldValue = updated
+                                viewModel.onBodyChanged(updated.text)
+                            },
+                            modifier = Modifier.fillMaxWidth().heightIn(min = 320.dp)
+                                .semantics { contentDescription = "笔记正文" },
+                            enabled = !state.isLoading,
+                            placeholder = { Text("写下你的想法…", color = noteColorSecondaryForeground(state.colorKey, state.customColorArgb)) },
+                            textStyle = MaterialTheme.typography.bodyLarge.copy(
+                                fontSize = 16.sp,
+                                lineHeight = 24.sp,
+                                color = noteColorForeground(state.colorKey, state.customColorArgb)
+                            ),
+                            maxLines = 20,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
+                            colors = editorTextFieldColors(state.colorKey, state.customColorArgb)
+                        )
+                    }
+                } else {
+                    items(previewBlocks, key = { "preview-${it.lineIndex}" }) { block ->
+                        MarkdownPreviewBlock(
+                            block = block,
+                            foreground = noteColorForeground(state.colorKey, state.customColorArgb),
+                            onTaskToggled = viewModel::onChecklistItemToggled
+                        )
+                    }
                 }
-                Spacer(Modifier.height(8.dp))
-                TextField(
-                    value = state.body,
-                    onValueChange = viewModel::onBodyChanged,
-                    modifier = Modifier.fillMaxWidth().heightIn(min = 320.dp)
-                        .semantics { contentDescription = "笔记正文" },
-                    enabled = !state.isLoading,
-                    placeholder = { Text("写下你的想法…", color = noteColorSecondaryForeground(state.colorKey, state.customColorArgb)) },
-                    textStyle = MaterialTheme.typography.bodyLarge.copy(
-                        fontSize = 16.sp,
-                        lineHeight = 24.sp,
-                        color = noteColorForeground(state.colorKey, state.customColorArgb)
-                    ),
-                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
-                    colors = editorTextFieldColors(state.colorKey, state.customColorArgb)
-                )
             }
         }
     }
+}
+
+@Composable
+private fun MarkdownPreviewBlock(
+    block: MarkdownBlock,
+    foreground: Color,
+    onTaskToggled: (Int) -> Unit
+) {
+    val linkColor = MaterialTheme.colorScheme.primary
+    when (block) {
+        is MarkdownBlock.Heading -> {
+            val style = when (block.level) {
+                1 -> MaterialTheme.typography.headlineLarge
+                2 -> MaterialTheme.typography.headlineMedium
+                3 -> MaterialTheme.typography.headlineSmall
+                4 -> MaterialTheme.typography.titleLarge
+                5 -> MaterialTheme.typography.titleMedium
+                else -> MaterialTheme.typography.titleSmall
+            }
+            MarkdownInlineText(block.text, style, foreground, linkColor)
+        }
+        is MarkdownBlock.Paragraph -> MarkdownInlineText(block.text, MaterialTheme.typography.bodyLarge, foreground, linkColor)
+        is MarkdownBlock.Quote -> Row(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(Modifier.width(3.dp).heightIn(min = 28.dp).background(MaterialTheme.colorScheme.primary))
+            Spacer(Modifier.width(10.dp))
+            MarkdownInlineText(block.text, MaterialTheme.typography.bodyLarge, foreground, linkColor)
+        }
+        is MarkdownBlock.ListItem -> Row(
+            modifier = Modifier.fillMaxWidth().padding(start = 8.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            Text(block.marker, modifier = Modifier.width(30.dp), color = foreground)
+            MarkdownInlineText(block.text, MaterialTheme.typography.bodyLarge, foreground, linkColor)
+        }
+        is MarkdownBlock.Task -> Row(
+            modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Checkbox(
+                checked = block.checked,
+                onCheckedChange = { onTaskToggled(block.lineIndex) },
+                modifier = Modifier.semantics {
+                    contentDescription = "${if (block.checked) "取消完成" else "完成"}任务：${block.text.ifBlank { "新任务" }}"
+                }
+            )
+            MarkdownInlineText(block.text, MaterialTheme.typography.bodyLarge, foreground, linkColor)
+        }
+        is MarkdownBlock.Code -> Card(
+            modifier = Modifier.fillMaxWidth(),
+            colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surfaceVariant)
+        ) {
+            Column(Modifier.fillMaxWidth().padding(12.dp)) {
+                if (block.language.isNotBlank()) {
+                    Text(block.language, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    Spacer(Modifier.height(4.dp))
+                }
+                Text(
+                    block.text,
+                    modifier = Modifier.fillMaxWidth(),
+                    style = MaterialTheme.typography.bodyMedium.copy(fontFamily = androidx.compose.ui.text.font.FontFamily.Monospace),
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        }
+        is MarkdownBlock.Blank -> Spacer(Modifier.height(4.dp))
+    }
+}
+
+@Composable
+private fun MarkdownInlineText(
+    markdown: String,
+    style: androidx.compose.ui.text.TextStyle,
+    foreground: Color,
+    linkColor: Color
+) {
+    val uriHandler = LocalUriHandler.current
+    val annotated = remember(markdown, linkColor) { inlineMarkdownAnnotatedString(markdown, linkColor) }
+    var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
+    Text(
+        text = annotated,
+        modifier = Modifier.fillMaxWidth().pointerInput(annotated, uriHandler) {
+            detectTapGestures { position ->
+                val offset = layoutResult?.getOffsetForPosition(position) ?: return@detectTapGestures
+                if (offset < annotated.length) {
+                    annotated.getStringAnnotations("URL", offset, offset + 1)
+                        .firstOrNull()
+                        ?.item
+                        ?.let(::safeExternalMarkdownUrl)
+                        ?.let { url -> runCatching { uriHandler.openUri(url) } }
+                }
+            }
+        },
+        style = style,
+        color = foreground,
+        onTextLayout = { layoutResult = it }
+    )
 }
 
 @Composable

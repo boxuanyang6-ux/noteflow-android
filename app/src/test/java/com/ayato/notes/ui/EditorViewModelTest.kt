@@ -296,6 +296,59 @@ class EditorViewModelTest {
     }
 
     @Test
+    fun rapidLongTextInputIsDebouncedAndUndoRedoUsesTheExistingSavePath() = runTest(dispatcher) {
+        val editor = newEditor()
+        val first = "A".repeat(40_000)
+        val second = first + "B"
+        val third = second + "C"
+
+        editor.onBodyChanged(first, nowMillis = 100)
+        editor.onBodyChanged(second, nowMillis = 200)
+        editor.onBodyChanged(third, nowMillis = 300)
+        assertEquals(0, repository.writeCount)
+        advanceTimeBy(399)
+        runCurrent()
+        assertEquals(0, repository.writeCount)
+        advanceTimeBy(1)
+        runCurrent()
+        assertEquals(1, repository.writeCount)
+        assertEquals(third, repository.notes.value.single().body)
+
+        assertTrue(editor.undoBody())
+        assertEquals("", editor.uiState.value.body)
+        assertEquals(1, repository.writeCount)
+        advanceTimeBy(400)
+        runCurrent()
+        assertEquals(2, repository.writeCount)
+        assertEquals("", repository.notes.value.single().body)
+
+        assertTrue(editor.redoBody())
+        assertEquals(third, editor.uiState.value.body)
+        advanceTimeBy(400)
+        runCurrent()
+        assertEquals(3, repository.writeCount)
+        assertEquals(third, repository.notes.value.single().body)
+    }
+
+    @Test
+    fun formattingAndChecklistChangesCanBeUndoneAndRedone() = runTest(dispatcher) {
+        val editor = newEditor()
+        editor.onBodyChanged("Keep this", nowMillis = 1)
+        editor.applyBodyEdit(MarkdownEditorActions.bold("Keep this", 0, 9), nowMillis = 2)
+        assertEquals("**Keep this**", editor.uiState.value.body)
+
+        assertTrue(editor.undoBody())
+        assertEquals("Keep this", editor.uiState.value.body)
+        assertTrue(editor.redoBody())
+        assertEquals("**Keep this**", editor.uiState.value.body)
+
+        editor.onChecklistItemInserted()
+        assertEquals("**Keep this**\n- [ ] ", editor.uiState.value.body)
+        assertTrue(editor.undoBody())
+        assertEquals("**Keep this**", editor.uiState.value.body)
+    }
+
+    @Test
     fun deletingAndUndoingRestoresTheEditedNote() = runTest(dispatcher) {
         val original = Note(id = 7L, title = "Draft", body = "Before", updatedAt = 10L, createdAt = 1L, isPinned = true)
         repository.notes.value = listOf(original)

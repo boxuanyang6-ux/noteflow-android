@@ -16,6 +16,8 @@ NoteFlow 是一款离线优先的原生 Android 纯文本笔记应用，使用 K
 - 主列表和搜索结果按“已置顶 / 其他笔记”分组（仅显示非空组）；置顶卡片显示 pin 图标和“已置顶”文字。
 - 笔记支持默认、主色、辅色、强调色和暖色五种预设，也可输入 6 位 HEX 自定义色；颜色写入不透明 ARGB 并按预设色或自定义色筛选。编辑器预览、列表卡片和回收站保持一致，浅/深主题使用轻量色调和主题前景文字以维持可读性。
 - 编辑器可插入、勾选和取消勾选 Markdown 任务项（`- [ ]` / `- [x]`）；清单由笔记正文单独承载，沿用本地自动保存，不创建重复任务表。
+- 编辑器支持 H1–H6、粗体/斜体/删除线、引用、无序/有序列表、代码块、超链接、Markdown 预览、撤销/恢复、复制与系统分享；预览按需解析并使用懒加载，外链只开放 HTTP/HTTPS。
+- 长文本使用固定可视行数的正文输入框与懒列表预览；快速输入合并撤销快照，保留的历史有数量和字符上限，自动保存沿用 400ms 防抖。
 - 支持标签的创建、改名、删除与自定义 HEX 颜色；每条笔记可关联多个标签，可按标签筛选，并在列表和编辑器中查看关联标签。删除标签只移除标签及关联，不删除笔记。
 - 搜索结果会高亮标题、正文和标签中的关键词；搜索页保留最近 8 条本地查询，可移除单条或清空；结果按置顶优先、更新时间倒序、ID 倒序稳定排列，并明确显示排序规则与无结果提示。
 - 置顶重排与标记状态变化有轻量动效；系统减少动画时直接到达同一最终状态。列表滚动时 FAB 会收窄/展开；支持动态色、浅/深主题、TalkBack 和系统字体缩放。
@@ -32,11 +34,19 @@ Windows 可运行 `gradlew.bat clean assembleDebug testDebugUnitTest compileDebu
 
 ## 测试与发布说明
 
-清单批次 clean Debug 构建成功；56 项 JVM 单元测试通过（0 失败、0 错误、0 跳过），AndroidTest Kotlin 源码编译成功。清单测试覆盖 Markdown 项解析/切换、编辑器正文自动保存及重载后状态保留。本批不新增数据库表或迁移；清单只写入现有正文。AndroidTest 未在设备或模拟器执行；当前 ARM64 构建环境中的 adb 是 x86-64 版本，无法启动 instrumentation 测试。
+编辑器批次 clean Debug 构建成功；67 项 JVM 单元测试通过（0 失败、0 错误、0 跳过），AndroidTest Kotlin 源码编译成功。测试覆盖格式转换、块/行内解析、安全 URL、有限撤销历史、复制/分享文本、清单正文往返，以及 40,000 字符快速输入在 400ms 防抖后仅触发一次 Repository upsert（由测试替身计数）。本批没有新增数据库表或迁移。AndroidTest 未在设备或模拟器执行；当前 ARM64 构建环境中的 adb 为 x86-64，无法启动。
+
+清单批次 clean Debug 构建成功；56 项 JVM 单元测试通过（0 失败、0 错误、0 跳过），AndroidTest Kotlin 源码编译成功。清单测试覆盖 Markdown 项解析/切换、编辑器正文自动保存及重载后状态保留；清单只写入现有正文。
 
 README 的 Releases 链接指向 `boxuanyang6-ux/noteflow-android`，该新仓库当前尚无 Release；旧 `boxuanyang6-ux/noteflow` 仓库与既有 Release 保持不变。本地 Debug APK 不是面向生产分发的签名版本，设备级交互、无障碍和系统栏行为仍待真机或模拟器验证。
 
-本次清单批次 Debug APK（包名 `com.ayato.notes`、versionName `0.1.0`、versionCode `1`；APK ZIP 完整性和 Android Debug 签名已核验）SHA-256：
+本次 Markdown 编辑器批次 Debug APK（包名 `com.ayato.notes`、versionName `0.1.0`、versionCode `1`；APK ZIP 完整性和 Android Debug 签名已核验）SHA-256：
+
+```text
+b8af5cde682228945e8de2fcd0a26b9014aeed656ac57695554f55f6e945c58f
+```
+
+上一清单批次 Debug APK SHA-256：
 
 ```text
 32adfb047f869cdf6ff8de09b10ab7e8842c499b2fa32fe40816912fffb0a292

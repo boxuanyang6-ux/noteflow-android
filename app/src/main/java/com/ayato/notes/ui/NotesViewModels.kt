@@ -168,7 +168,9 @@ data class EditorUiState(
     val isLoading: Boolean = false,
     val loadFailed: Boolean = false,
     val saveStatus: SaveStatus = SaveStatus.SAVED,
-    val customColorArgb: Long? = null
+    val customColorArgb: Long? = null,
+    val canUndoBody: Boolean = false,
+    val canRedoBody: Boolean = false
 )
 
 object EditorSavePolicy {
@@ -198,6 +200,7 @@ class EditorViewModel(
     val uiState: StateFlow<EditorUiState> = _uiState.asStateFlow()
 
     private val saveMutex = Mutex()
+    private val bodyHistory = EditorBodyHistory()
     private var debounceJob: Job? = null
 
     init {
@@ -249,17 +252,59 @@ class EditorViewModel(
         scheduleSave()
     }
 
-    fun onBodyChanged(value: String) {
+    fun onBodyChanged(
+        value: String,
+        coalesceTyping: Boolean = true,
+        nowMillis: Long = System.currentTimeMillis()
+    ) {
         if (_uiState.value.isLoading || _uiState.value.loadFailed) return
         val current = _uiState.value
-        _uiState.value = current.copy(body = value, version = current.version + 1, saveStatus = SaveStatus.SAVING)
+        if (current.body == value) return
+        bodyHistory.record(current.body, value, nowMillis, coalesceTyping)
+        _uiState.value = current.copy(
+            body = value,
+            version = current.version + 1,
+            saveStatus = SaveStatus.SAVING,
+            canUndoBody = bodyHistory.availability().canUndo,
+            canRedoBody = bodyHistory.availability().canRedo
+        )
         scheduleSave()
+    }
+
+    internal fun applyBodyEdit(edit: MarkdownEditResult, nowMillis: Long = System.currentTimeMillis()) {
+        onBodyChanged(edit.text, coalesceTyping = false, nowMillis = nowMillis)
+    }
+
+    fun undoBody(): Boolean {
+        if (_uiState.value.isLoading || _uiState.value.loadFailed) return false
+        return restoreBodyFromHistory(bodyHistory.undo(_uiState.value.body))
+    }
+
+    fun redoBody(): Boolean {
+        if (_uiState.value.isLoading || _uiState.value.loadFailed) return false
+        return restoreBodyFromHistory(bodyHistory.redo(_uiState.value.body))
+    }
+
+    private fun restoreBodyFromHistory(restoredBody: String?): Boolean {
+        if (restoredBody == null) return false
+        val current = _uiState.value
+        if (current.isLoading || current.loadFailed) return false
+        val availability = bodyHistory.availability()
+        _uiState.value = current.copy(
+            body = restoredBody,
+            version = current.version + 1,
+            saveStatus = SaveStatus.SAVING,
+            canUndoBody = availability.canUndo,
+            canRedoBody = availability.canRedo
+        )
+        scheduleSave()
+        return true
     }
 
     fun onChecklistItemInserted() {
         val current = _uiState.value
         if (current.isLoading || current.loadFailed) return
-        onBodyChanged(ChecklistText.appendItem(current.body))
+        onBodyChanged(ChecklistText.appendItem(current.body), coalesceTyping = false)
     }
 
     fun onChecklistItemToggled(lineIndex: Int) {
@@ -267,7 +312,7 @@ class EditorViewModel(
         if (current.isLoading || current.loadFailed) return
         ChecklistText.toggleLine(current.body, lineIndex)
             ?.takeIf { it != current.body }
-            ?.let(::onBodyChanged)
+            ?.let { onBodyChanged(it, coalesceTyping = false) }
     }
 
     fun onColorChanged(colorKey: Int) {
