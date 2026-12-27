@@ -4,6 +4,8 @@ NoteFlow 是一款离线优先的原生 Android 纯文本笔记应用，使用 K
 
 [NoteFlow 新仓库 Releases（当前尚无 Release）](https://github.com/boxuanyang6-ux/noteflow-android/releases)
 
+[阶段五最终验收记录](FINAL_ACCEPTANCE.md)
+
 ## 功能
 
 - 按最近修改时间排序的笔记列表，支持创建、编辑与标题/正文/标签搜索。

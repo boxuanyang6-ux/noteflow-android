@@ -21,10 +21,13 @@ import com.ayato.notes.data.PinChangeResult
 import com.ayato.notes.data.Tag
 import com.ayato.notes.data.NotesRepository
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
@@ -286,13 +289,48 @@ class EditorViewModelTest {
     }
 
     @Test
-    fun flushPersistsPendingEditImmediately() = runTest(dispatcher) {
+    fun onStopFlushPersistsPendingEditImmediately() = runTest(dispatcher) {
         val viewModel = newEditor()
         viewModel.onTitleChanged("On the way out")
 
-        assertTrue(viewModel.flush())
+        assertTrue(flushEditorOnStop(viewModel))
         assertEquals("On the way out", repository.notes.value.single().title)
         assertEquals(SaveStatus.SAVED, viewModel.uiState.value.saveStatus)
+    }
+
+    @Test
+    fun onStopFlushPersistsPendingEditWhenLifecycleCoroutineIsCancelled() = runTest(dispatcher) {
+        val viewModel = newEditor()
+        viewModel.onTitleChanged("Cancelled lifecycle caller")
+        var flushResult = false
+        val lifecycleJob = launch(start = CoroutineStart.UNDISPATCHED) {
+            try {
+                awaitCancellation()
+            } finally {
+                flushResult = flushEditorOnStop(viewModel)
+            }
+        }
+
+        lifecycleJob.cancelAndJoin()
+
+        assertTrue(flushResult)
+        assertEquals("Cancelled lifecycle caller", repository.notes.value.single().title)
+        assertEquals(SaveStatus.SAVED, viewModel.uiState.value.saveStatus)
+    }
+
+    @Test
+    fun bulkPinAndSoftDeleteAffectOnlyDistinctRequestedActiveNotes() = runTest(dispatcher) {
+        repository.notes.value = listOf(
+            Note(id = 31L, title = "First", body = "", updatedAt = 20L, createdAt = 10L),
+            Note(id = 32L, title = "Second", body = "", updatedAt = 10L, createdAt = 5L)
+        )
+        val viewModel = NotesViewModel(repository)
+
+        assertEquals(2, viewModel.setPinnedNotes(listOf(31L, 32L, 31L), isPinned = true))
+        assertTrue(repository.notes.value.all(Note::isPinned))
+        assertEquals(1, viewModel.softDeleteNotes(listOf(31L, 999L, 31L)))
+        assertEquals(listOf(32L), repository.notes.value.mapNotNull(Note::id))
+        assertEquals(listOf(31L), repository.deletedNotes.value.mapNotNull(Note::id))
     }
 
     @Test

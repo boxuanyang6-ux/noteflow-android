@@ -571,6 +571,9 @@ interface NoteDao {
     @Query("UPDATE notes SET is_pinned = :isPinned WHERE id = :id AND is_deleted = 0")
     suspend fun setPinned(id: Long, isPinned: Boolean): Int
 
+    @Query("UPDATE notes SET is_pinned = :isPinned WHERE is_deleted = 0 AND id IN (:ids)")
+    suspend fun setPinnedForNotes(ids: List<Long>, isPinned: Boolean): Int
+
     @Query(
         "UPDATE notes SET is_pinned = :restoreTo WHERE id = :id AND is_pinned = :expected AND is_deleted = 0"
     )
@@ -578,6 +581,9 @@ interface NoteDao {
 
     @Query("UPDATE notes SET is_deleted = 1 WHERE id = :id AND is_deleted = 0")
     suspend fun softDelete(id: Long): Int
+
+    @Query("UPDATE notes SET is_deleted = 1 WHERE is_deleted = 0 AND id IN (:ids)")
+    suspend fun softDeleteNotes(ids: List<Long>): Int
 
     @Query("UPDATE notes SET is_deleted = 0 WHERE id = :id AND is_deleted = 1")
     suspend fun restoreDeleted(id: Long): Int
@@ -720,9 +726,19 @@ interface NotesRepository {
     suspend fun updateTag(tag: Tag): Tag
     suspend fun deleteTag(id: Long): Boolean
     suspend fun setPinned(id: Long, isPinned: Boolean): Boolean
+    suspend fun setPinnedNotes(ids: List<Long>, isPinned: Boolean): Int {
+        var changed = 0
+        ids.distinct().forEach { id -> if (setPinned(id, isPinned)) changed++ }
+        return changed
+    }
     suspend fun changePinned(id: Long, isPinned: Boolean): PinChangeResult
     suspend fun undoPinned(change: PinChange): Boolean
     suspend fun softDelete(id: Long): Boolean
+    suspend fun softDeleteNotes(ids: List<Long>): Int {
+        var deleted = 0
+        ids.distinct().forEach { id -> if (softDelete(id)) deleted++ }
+        return deleted
+    }
     suspend fun restoreDeleted(id: Long): Boolean
     suspend fun permanentlyDelete(id: Long): Boolean
     suspend fun emptyRecycleBin(): Int
@@ -1008,6 +1024,15 @@ class RoomNotesRepository(
         succeeded
     }
 
+    override suspend fun setPinnedNotes(ids: List<Long>, isPinned: Boolean): Int = pinMutex.withLock {
+        val distinctIds = ids.distinct()
+        if (distinctIds.isEmpty()) return@withLock 0
+        val activeIds = distinctIds.filter { dao.getById(it) != null }
+        val updated = dao.setPinnedForNotes(activeIds, isPinned)
+        activeIds.forEach(::nextPinRevision)
+        updated
+    }
+
     override suspend fun changePinned(id: Long, isPinned: Boolean): PinChangeResult = pinMutex.withLock {
         val existing = dao.getById(id) ?: return@withLock PinChangeResult.Failed
         if (existing.isPinned == isPinned) {
@@ -1039,6 +1064,15 @@ class RoomNotesRepository(
     override suspend fun softDelete(id: Long): Boolean = pinMutex.withLock {
         val deleted = dao.softDelete(id) > 0
         if (deleted) nextPinRevision(id)
+        deleted
+    }
+
+    override suspend fun softDeleteNotes(ids: List<Long>): Int = pinMutex.withLock {
+        val distinctIds = ids.distinct()
+        if (distinctIds.isEmpty()) return@withLock 0
+        val activeIds = distinctIds.filter { dao.getById(it) != null }
+        val deleted = dao.softDeleteNotes(activeIds)
+        activeIds.forEach(::nextPinRevision)
         deleted
     }
 

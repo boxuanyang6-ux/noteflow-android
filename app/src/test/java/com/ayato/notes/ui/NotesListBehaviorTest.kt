@@ -52,6 +52,16 @@ class NotesListBehaviorTest {
     }
 
     @Test
+    fun selectionTogglesByStableIdAndDropsNotesOutsideTheVisibleFilter() {
+        val second = Note(id = 2L, title = "Second", body = "", updatedAt = 10L, createdAt = 5L)
+
+        assertEquals(setOf(1L), toggleSelectedNoteId(emptySet(), 1L))
+        assertEquals(setOf(2L), toggleSelectedNoteId(setOf(1L, 2L), 1L))
+        assertEquals(setOf(2L), retainVisibleNoteIds(setOf(1L, 2L), listOf(second)))
+        assertTrue(retainVisibleNoteIds(setOf(1L), listOf(second)).isEmpty())
+    }
+
+    @Test
     fun colorFilterReturnsAllNotesOrOnlyTheSelectedColor() {
         val default = Note(id = 1L, title = "Default", body = "", updatedAt = 30L, createdAt = 10L)
         val secondary = Note(

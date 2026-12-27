@@ -167,6 +167,12 @@ class NotesViewModel(
 
     suspend fun emptyRecycleBin(): Int = repository.emptyRecycleBin()
 
+    suspend fun setPinnedNotes(noteIds: Collection<Long>, isPinned: Boolean): Int =
+        repository.setPinnedNotes(noteIds.distinct(), isPinned)
+
+    suspend fun softDeleteNotes(noteIds: Collection<Long>): Int =
+        repository.softDeleteNotes(noteIds.distinct())
+
     suspend fun createTag(name: String, colorArgb: Long): Tag = repository.createTag(name, colorArgb)
 
     suspend fun updateTag(tag: Tag): Tag = repository.updateTag(tag)
@@ -223,6 +229,8 @@ object EditorSavePolicy {
     ): Boolean = noteId != null || title.isNotBlank() || body.isNotBlank() ||
         colorKey != NoteColor.DEFAULT.key || hasTags || customColorArgb != null
 }
+
+internal suspend fun flushEditorOnStop(viewModel: EditorViewModel): Boolean = viewModel.flush()
 
 class EditorViewModel(
     private val repository: NotesRepository,
@@ -623,10 +631,10 @@ class EditorViewModel(
         scheduleSave(delayMillis = 0)
     }
 
-    suspend fun flush(): Boolean {
+    suspend fun flush(): Boolean = withContext(NonCancellable) {
         debounceJob?.cancel()
         debounceJob?.join()
-        return saveCurrent()
+        saveCurrent()
     }
 
     private suspend fun saveCurrent(): Boolean = saveMutex.withLock {

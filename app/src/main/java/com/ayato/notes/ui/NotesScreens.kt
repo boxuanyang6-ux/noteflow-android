@@ -224,6 +224,12 @@ internal fun filterNotesByColor(
 internal fun filterNotesByTag(notes: List<Note>, tagId: Long?): List<Note> =
     if (tagId == null) notes else notes.filter { note -> note.tags.any { it.id == tagId } }
 
+internal fun toggleSelectedNoteId(selected: Set<Long>, noteId: Long): Set<Long> =
+    if (noteId in selected) selected - noteId else selected + noteId
+
+internal fun retainVisibleNoteIds(selected: Set<Long>, notes: List<Note>): Set<Long> =
+    selected intersect notes.mapNotNull(Note::id).toSet()
+
 internal fun parseTagColorHex(value: String): Long? {
     return parseOpaqueColorHex(value)
 }
@@ -490,7 +496,7 @@ fun NotesRoot(
             scope.launch {
                 try {
                     NoteBackupTransfer.exportBackup(context, uri, repository)
-                    snackbarHostState.showSnackbar("ZIP 备份已保存；当前版本不含附件。")
+                    snackbarHostState.showSnackbar("ZIP 备份已保存，包含笔记与支持的附件。")
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (error: Exception) {
@@ -568,7 +574,7 @@ fun NotesRoot(
             readMotionEnabled = { readAnimatorMotionEnabled(context) },
             onMotionEnabledChanged = { motionEnabled = it }
         )
-        if (usesAnimatorDurationScaleChangeListener(Build.VERSION.SDK_INT)) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val subscription = registerAnimatorDurationScaleChangeListener { scale ->
                 motionEnabled = animatorMotionEnabledForScale(scale)
             }
@@ -635,6 +641,32 @@ fun NotesRoot(
                 operation = { notesViewModel.changePinned(note, isPinned) },
                 undo = notesViewModel::undoPinned
             )
+        }
+    }
+
+    val onBulkSetPinned: (Set<Long>, Boolean) -> Unit = { noteIds, isPinned ->
+        scope.launch {
+            try {
+                val changed = notesViewModel.setPinnedNotes(noteIds, isPinned)
+                snackbarHostState.showSnackbar("已更新 $changed 条笔记的置顶状态")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                snackbarHostState.showSnackbar("批量置顶失败，请重试")
+            }
+        }
+    }
+
+    val onBulkDelete: (Set<Long>) -> Unit = { noteIds ->
+        scope.launch {
+            try {
+                val deleted = notesViewModel.softDeleteNotes(noteIds)
+                snackbarHostState.showSnackbar("已将 $deleted 条笔记移入回收站")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                snackbarHostState.showSnackbar("批量删除失败，请重试")
+            }
         }
     }
 
@@ -712,7 +744,9 @@ fun NotesRoot(
                         currentScreen = AppScreen.EDITOR
                     },
                     onDeleteNote = onDeleteFromList,
-                    onSetPinned = onSetPinnedFromList
+                    onSetPinned = onSetPinnedFromList,
+                    onBulkSetPinned = onBulkSetPinned,
+                    onBulkDelete = onBulkDelete
                 )
 
                 AppScreen.GRAPH -> NoteGraphScreen(
@@ -844,17 +878,26 @@ private fun NotesListScreen(
     onCreate: () -> Unit,
     onOpenNote: (Long) -> Unit,
     onDeleteNote: (Note) -> Unit,
-    onSetPinned: (Note, Boolean) -> Unit
+    onSetPinned: (Note, Boolean) -> Unit,
+    onBulkSetPinned: (Set<Long>, Boolean) -> Unit,
+    onBulkDelete: (Set<Long>) -> Unit
 ) {
     val notes by viewModel.notes.collectAsStateWithLifecycle()
     val tags by viewModel.tags.collectAsStateWithLifecycle()
     var dataMenuExpanded by remember { mutableStateOf(false) }
+    var selectionMode by remember { mutableStateOf(false) }
+    var selectedNoteIds by remember { mutableStateOf(emptySet<Long>()) }
     var selectedColorKey by rememberSaveable { mutableStateOf<Int?>(null) }
     var selectedCustomColorArgb by rememberSaveable { mutableStateOf<Long?>(null) }
     var selectedTagId by rememberSaveable { mutableStateOf<Long?>(null) }
     val customColors = remember(notes) { notes.mapNotNull(Note::customColorArgb).distinct().sorted() }
     val visibleNotes = remember(notes, selectedColorKey, selectedCustomColorArgb, selectedTagId) {
         filterNotesByTag(filterNotesByColor(notes, selectedColorKey, selectedCustomColorArgb), selectedTagId)
+    }
+    val visibleNoteIds = remember(visibleNotes) { visibleNotes.mapNotNull(Note::id).toSet() }
+    val allVisibleNotesSelected = visibleNoteIds.isNotEmpty() && selectedNoteIds.containsAll(visibleNoteIds)
+    LaunchedEffect(visibleNotes) {
+        selectedNoteIds = retainVisibleNoteIds(selectedNoteIds, visibleNotes)
     }
     LaunchedEffect(tags, selectedTagId) {
         if (selectedTagId != null && tags.none { it.id == selectedTagId }) selectedTagId = null
@@ -887,8 +930,21 @@ private fun NotesListScreen(
         topBar = {
             Column {
                 TopAppBar(
-                    title = { Text("笔记", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) },
+                    title = {
+                        Text(
+                            if (selectionMode) "已选 ${selectedNoteIds.size} 项" else "笔记",
+                            style = MaterialTheme.typography.headlineSmall,
+                            fontWeight = FontWeight.SemiBold
+                        )
+                    },
                     actions = {
+                        if (selectionMode) TextButton(
+                            onClick = {
+                                selectionMode = false
+                                selectedNoteIds = emptySet()
+                            },
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        ) { Text("取消") }
                         Box {
                             TextButton(
                                 onClick = { dataMenuExpanded = true },
@@ -915,6 +971,10 @@ private fun NotesListScreen(
                                 DropdownMenuItem(
                                     text = { Text("笔记关系图") },
                                     onClick = { dataMenuExpanded = false; onOpenGraph() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("批量选择笔记") },
+                                    onClick = { dataMenuExpanded = false; selectionMode = true }
                                 )
                             }
                         }
@@ -1021,10 +1081,39 @@ private fun NotesListScreen(
                         )
                     }
                 }
+                if (selectionMode) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 14.dp, vertical = 2.dp),
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        TextButton(onClick = {
+                            selectedNoteIds = if (allVisibleNotesSelected) emptySet() else visibleNoteIds
+                        }) { Text(if (allVisibleNotesSelected) "取消全选" else "全选") }
+                        TextButton(
+                            enabled = selectedNoteIds.isNotEmpty(),
+                            onClick = { onBulkSetPinned(selectedNoteIds, true) }
+                        ) { Text("批量置顶") }
+                        TextButton(
+                            enabled = selectedNoteIds.isNotEmpty(),
+                            onClick = { onBulkSetPinned(selectedNoteIds, false) }
+                        ) { Text("取消置顶") }
+                        TextButton(
+                            enabled = selectedNoteIds.isNotEmpty(),
+                            onClick = {
+                                onBulkDelete(selectedNoteIds)
+                                selectedNoteIds = emptySet()
+                                selectionMode = false
+                            }
+                        ) { Text("移入回收站") }
+                    }
+                }
             }
         },
         floatingActionButton = {
-            ExtendedFloatingActionButton(
+            if (!selectionMode) ExtendedFloatingActionButton(
                 expanded = true,
                 onClick = onCreate,
                 icon = { Icon(Icons.Default.Add, contentDescription = null) },
@@ -1080,7 +1169,10 @@ private fun NotesListScreen(
                     motionEnabled = motionEnabled,
                     onOpenNote = onOpenNote,
                     onDeleteNote = onDeleteNote,
-                    onSetPinned = onSetPinned
+                    onSetPinned = onSetPinned,
+                    selectionMode = selectionMode,
+                    selectedNoteIds = selectedNoteIds,
+                    onToggleSelection = { id -> selectedNoteIds = toggleSelectedNoteId(selectedNoteIds, id) }
                 )
             }
         }
@@ -1518,7 +1610,10 @@ private fun LazyListScope.noteSectionItems(
     onOpenNote: (Long) -> Unit,
     onDeleteNote: (Note) -> Unit,
     onSetPinned: (Note, Boolean) -> Unit,
-    searchQuery: String? = null
+    searchQuery: String? = null,
+    selectionMode: Boolean = false,
+    selectedNoteIds: Set<Long> = emptySet(),
+    onToggleSelection: (Long) -> Unit = {}
 ) {
     sections.forEach { section ->
         item(key = "section-${section.label}") {
@@ -1533,10 +1628,15 @@ private fun LazyListScope.noteSectionItems(
         items(section.notes, key = { it.id ?: 0L }) { note ->
             NoteCard(
                 note = note,
-                onClick = { note.id?.let(onOpenNote) },
+                onClick = {
+                    note.id?.let { id -> if (selectionMode) onToggleSelection(id) else onOpenNote(id) }
+                },
                 onDelete = { onDeleteNote(note) },
                 onSetPinned = { isPinned -> onSetPinned(note, isPinned) },
                 motionEnabled = motionEnabled,
+                selectionMode = selectionMode,
+                isSelected = note.id?.let(selectedNoteIds::contains) == true,
+                onSelectionToggle = { note.id?.let(onToggleSelection) },
                 searchQuery = searchQuery,
                 modifier = Modifier.animateItem(
                     placementSpec = if (motionEnabled) spring(stiffness = Spring.StiffnessMediumLow) else null
@@ -1553,8 +1653,11 @@ private fun NoteCard(
     onDelete: () -> Unit,
     onSetPinned: (Boolean) -> Unit,
     motionEnabled: Boolean,
+    modifier: Modifier = Modifier,
     searchQuery: String? = null,
-    modifier: Modifier = Modifier
+    selectionMode: Boolean = false,
+    isSelected: Boolean = false,
+    onSelectionToggle: () -> Unit = onClick
 ) {
     var menuExpanded by remember(note.id) { mutableStateOf(false) }
     Card(
@@ -1568,10 +1671,18 @@ private fun NoteCard(
     ) {
         Row(
             modifier = Modifier.fillMaxWidth()
+                .semantics { selected = isSelected }
                 .clickable(role = Role.Button, onClick = onClick)
                 .padding(horizontal = 20.dp, vertical = 14.dp),
             verticalAlignment = Alignment.Top
         ) {
+            if (selectionMode) {
+                Checkbox(
+                    checked = isSelected,
+                    onCheckedChange = { onSelectionToggle() },
+                    modifier = Modifier.padding(end = 8.dp)
+                )
+            }
             Column(Modifier.weight(1f).padding(top = 4.dp)) {
                 Row(verticalAlignment = Alignment.CenterVertically) {
                     Text(
@@ -1645,7 +1756,7 @@ private fun NoteCard(
                     color = noteColorSecondaryForeground(note.colorKey, note.customColorArgb),
                 )
             }
-            Box {
+            if (!selectionMode) Box {
                 IconButton(
                     onClick = { menuExpanded = true },
                     modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
@@ -1905,8 +2016,11 @@ private fun EditorScreen(
     val lifecycleOwner = LocalLifecycleOwner.current
     DisposableEffect(lifecycleOwner, viewModel) {
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_STOP && viewModel.uiState.value.isRecording) {
-                scope.launch { viewModel.stopVoiceRecording() }
+            if (event == Lifecycle.Event.ON_STOP) {
+                scope.launch {
+                    flushEditorOnStop(viewModel)
+                    if (viewModel.uiState.value.isRecording) viewModel.stopVoiceRecording()
+                }
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
