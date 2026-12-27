@@ -23,6 +23,7 @@ NoteFlow 是一款离线优先的原生 Android 纯文本笔记应用，使用 K
 - 编辑器支持用户主动开始的语音录音、暂停/继续、停止保存、播放和删除；录音仅保存在应用私有目录并关联笔记，不上传云端。麦克风权限仅在点击“开始录音”时请求；拒绝权限不影响其他笔记功能，应用进入后台时结束当前录音。
 - ZIP 备份版本 2 会携带录音附件元数据和实际音频文件；恢复会验证附件大小、CRC、SHA-256、路径与所属笔记，并恢复到本地应用私有目录。仍兼容旧版无附件 ZIP；重复笔记跳过时，其录音也跳过。数据库从 v6 经 v6→v7→v8 非破坏迁移升级，v7→v8 新增笔记链接表，不改动既有笔记和音频记录。
 - 支持离线稳定 ID 内部链接（`[[note:<id>|标题]]`）、反向链接、点击跳转和快速创建；唯一匹配的 `[[标题]]` 会转成 ID 链接，重名不误连。目标在回收站或已永久删除时会显示状态，改名不会破链；可从 ZIP 恢复链接并处理 ID 冲突。
+- 可从主列表“数据”菜单打开笔记关系图；使用稳定 ID 链接行绘制真实笔记节点和带方向箭头的链接，支持选中、显式打开、拖动节点、平移画布、双指/按钮缩放、适配全部和重置视图。提供含全部笔记及链接的可访问列表替代视图，并显示回收站与已永久删除目标状态；图查询仅在图页订阅，后台构建且画布按视口裁剪。
 - 置顶重排与标记状态变化有轻量动效；系统减少动画时直接到达同一最终状态。列表滚动时 FAB 会收窄/展开；支持动态色、浅/深主题、TalkBack 和系统字体缩放。
 
 ## 构建
@@ -36,6 +37,10 @@ NoteFlow 是一款离线优先的原生 Android 纯文本笔记应用，使用 K
 Windows 可运行 `gradlew.bat clean assembleDebug testDebugUnitTest compileDebugAndroidTestKotlin`。Debug APK 生成于 `app/build/outputs/apk/debug/app-debug.apk`。
 
 ## 测试与发布说明
+
+PRD 3.11 关系图批次 clean Debug 构建成功；120 项 JVM 测试通过（0 失败、0 错误、0 跳过），AndroidTest Kotlin 源码编译成功。图数据测试覆盖孤立节点、环与自链接、节点/边端点一致、来源被永久删除时忽略关系、回收站/恢复状态及永久删除目标的缺失节点；导航测试覆盖从编辑器返回关系图。Canvas 按视口裁剪链接并只创建可见节点控件，图数据在后台构建且仅由关系图订阅。手势、TalkBack 和大图性能未在设备/模拟器实测；当前环境的 adb 与 ARM64 主机架构不兼容。
+
+PRD 3.11 独立 Debug APK：包名 `com.ayato.notes`、versionName `0.1.0`、versionCode `1`，大小 23,015,111 bytes；APK ZIP 完整性与 Android Debug v2 签名已核验，SHA-256：`f26850817dbd285abc03eeefde5e8c92e2f659aed92e308c41468f953c6290b3`。构建与验证记录见 `deliverables/noteflow-graph-verification-20261227.log`。
 
 PRD 3.10 稳定 ID 内部链接批次 clean Debug 构建成功；114 项 JVM 测试通过（0 失败、0 错误、0 跳过），AndroidTest Kotlin 源码编译成功。测试覆盖唯一标题自动转链、显式 ID 在标题变化后保持稳定、非法链接 URI、编辑器自动转链、ZIP/Room 往返及 ID 冲突处理。实际 ZIP 导入干净 Room 数据库后核对笔记字段与关系；按 v7 schema 建立的 SQLite 空库和含笔记/音频数据的数据库执行 v7→v8 迁移 DDL 后，原记录逐项不变且外键检查通过。Room MigrationTestHelper AndroidTest 源码也已编译，但未在设备执行：当前主机为 ARM64，随附 adb 是 x86-64。
 

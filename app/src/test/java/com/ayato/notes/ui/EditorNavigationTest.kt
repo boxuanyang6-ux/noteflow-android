@@ -30,6 +30,12 @@ class EditorNavigationTest {
     }
 
     @Test
+    fun graphOriginReturnsToGraphAndUsesGraphBackLabel() {
+        assertEquals(AppScreen.GRAPH, editorBackTarget(AppScreen.GRAPH))
+        assertEquals("返回关系图", editorBackLabel(AppScreen.GRAPH))
+    }
+
+    @Test
     fun timelineOriginUsesTimelineBackLabel() {
         assertEquals("返回时间轴", editorBackLabel(AppScreen.TIMELINE))
     }

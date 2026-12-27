@@ -10,6 +10,7 @@ import androidx.lifecycle.viewmodel.CreationExtras
 import com.ayato.notes.data.Note
 import com.ayato.notes.data.AudioAttachment
 import com.ayato.notes.data.NoteColor
+import com.ayato.notes.data.NoteGraph
 import com.ayato.notes.data.NoteLinkInfo
 import com.ayato.notes.data.NoteLinkTargetStatus
 import com.ayato.notes.data.NoteUnavailableException
@@ -45,6 +46,8 @@ class NotesViewModel(
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
     val tags: StateFlow<List<Tag>> = repository.observeTags()
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptyList())
+    val noteGraph: StateFlow<NoteGraph> = repository.observeNoteGraph()
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), NoteGraph.EMPTY)
 
     private val _searchQuery = MutableStateFlow("")
     val searchQuery: StateFlow<String> = _searchQuery.asStateFlow()

@@ -19,8 +19,10 @@ import java.io.File
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.async.executeSQL
 import androidx.sqlite.driver.AndroidSQLiteDriver
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -103,6 +105,12 @@ data class NoteTagAssignment(
 interface NoteDao {
     @Query("SELECT * FROM notes WHERE is_deleted = 0 ORDER BY is_pinned DESC, updated_at DESC, id DESC")
     fun observeAll(): Flow<List<NoteEntity>>
+
+    @Query("SELECT * FROM notes ORDER BY id")
+    fun observeGraphNotes(): Flow<List<NoteEntity>>
+
+    @Query("SELECT * FROM note_links ORDER BY source_note_id, target_note_id")
+    fun observeGraphLinks(): Flow<List<NoteLinkEntity>>
 
     @Query("SELECT * FROM notes WHERE is_deleted = 0 ORDER BY updated_at DESC, id DESC LIMIT :limit")
     fun observeRecentlyUpdated(limit: Int): Flow<List<NoteEntity>>
@@ -665,6 +673,7 @@ interface NotesRepository {
     suspend fun audioAttachments(noteId: Long): List<AudioAttachment> = emptyList()
     fun observeOutgoingNoteLinks(sourceNoteId: Long): Flow<List<NoteLinkInfo>> = kotlinx.coroutines.flow.flowOf(emptyList())
     fun observeNoteBacklinks(targetNoteId: Long): Flow<List<NoteLinkInfo>> = kotlinx.coroutines.flow.flowOf(emptyList())
+    fun observeNoteGraph(): Flow<NoteGraph> = kotlinx.coroutines.flow.flowOf(NoteGraph.EMPTY)
     suspend fun resolveNoteLinkTarget(targetNoteId: Long): NoteLinkTargetStatus? = null
     suspend fun saveAudioAttachment(noteId: Long, source: File, durationMs: Long, fileName: String): AudioAttachment =
         throw UnsupportedOperationException("语音附件存储不可用")
@@ -716,6 +725,14 @@ class RoomNotesRepository(
 
     override fun observeNoteBacklinks(targetNoteId: Long): Flow<List<NoteLinkInfo>> =
         dao.observeNoteBacklinks(targetNoteId)
+
+    override fun observeNoteGraph(): Flow<NoteGraph> =
+        combine(dao.observeGraphNotes(), dao.observeGraphLinks()) { notes, links ->
+            NoteGraphBuilder.build(
+                notes.map { NoteGraphSourceNote(it.id, it.title, it.isDeleted) },
+                links
+            )
+        }.flowOn(Dispatchers.Default)
 
     override suspend fun resolveNoteLinkTarget(targetNoteId: Long): NoteLinkTargetStatus? =
         dao.getAnyNoteById(targetNoteId)?.let { NoteLinkTargetStatus(it.id, it.title, it.isDeleted) }

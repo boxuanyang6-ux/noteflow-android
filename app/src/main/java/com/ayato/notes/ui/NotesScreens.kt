@@ -165,7 +165,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import java.util.Locale
 
-internal enum class AppScreen { NOTES, TIMELINE, SEARCH, RECYCLE_BIN, TAG_MANAGER, EDITOR }
+internal enum class AppScreen { NOTES, TIMELINE, GRAPH, SEARCH, RECYCLE_BIN, TAG_MANAGER, EDITOR }
 
 internal data class NoteSection(val label: String, val notes: List<Note>)
 
@@ -252,12 +252,14 @@ private fun tagColorForeground(colorArgb: Long): Color {
 internal fun editorBackTarget(origin: AppScreen): AppScreen = when (origin) {
     AppScreen.SEARCH -> AppScreen.SEARCH
     AppScreen.TIMELINE -> AppScreen.TIMELINE
+    AppScreen.GRAPH -> AppScreen.GRAPH
     else -> AppScreen.NOTES
 }
 
 internal fun editorBackLabel(origin: AppScreen): String = when (origin) {
     AppScreen.SEARCH -> "返回搜索结果"
     AppScreen.TIMELINE -> "返回时间轴"
+    AppScreen.GRAPH -> "返回关系图"
     else -> "返回笔记列表"
 }
 
@@ -687,6 +689,7 @@ fun NotesRoot(
                     },
                     onSearch = { currentScreen = AppScreen.SEARCH },
                     onOpenTimeline = { currentScreen = AppScreen.TIMELINE },
+                    onOpenGraph = { currentScreen = AppScreen.GRAPH },
                     onOpenTrash = { currentScreen = AppScreen.RECYCLE_BIN },
                     onManageTags = { currentScreen = AppScreen.TAG_MANAGER },
                     onCreate = {
@@ -703,6 +706,17 @@ fun NotesRoot(
                     },
                     onDeleteNote = onDeleteFromList,
                     onSetPinned = onSetPinnedFromList
+                )
+
+                AppScreen.GRAPH -> NoteGraphScreen(
+                    graphFlow = notesViewModel.noteGraph,
+                    onBack = { currentScreen = AppScreen.NOTES },
+                    onOpenNote = { id ->
+                        editorOrigin = AppScreen.GRAPH
+                        selectedNoteId = id
+                        editorSession += 1
+                        currentScreen = AppScreen.EDITOR
+                    }
                 )
 
                 AppScreen.TIMELINE -> TimelineScreen(
@@ -817,6 +831,7 @@ private fun NotesListScreen(
     onRestoreBackup: () -> Unit,
     onSearch: () -> Unit,
     onOpenTimeline: () -> Unit,
+    onOpenGraph: () -> Unit,
     onOpenTrash: () -> Unit,
     onManageTags: () -> Unit,
     onCreate: () -> Unit,
@@ -889,6 +904,10 @@ private fun NotesListScreen(
                                 DropdownMenuItem(
                                     text = { Text("导出 ZIP 备份") },
                                     onClick = { dataMenuExpanded = false; onExportBackup() }
+                                )
+                                DropdownMenuItem(
+                                    text = { Text("笔记关系图") },
+                                    onClick = { dataMenuExpanded = false; onOpenGraph() }
                                 )
                             }
                         }
