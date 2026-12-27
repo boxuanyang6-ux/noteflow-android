@@ -23,6 +23,7 @@ NoteFlow 是一款离线优先的原生 Android 纯文本笔记应用，使用 K
 - 编辑器支持用户主动开始的语音录音、暂停/继续、停止保存、播放和删除；录音仅保存在应用私有目录并关联笔记，不上传云端。麦克风权限仅在点击“开始录音”时请求；拒绝权限不影响其他笔记功能，应用进入后台时结束当前录音。
 - ZIP 备份版本 2 会携带录音和图片附件元数据及实际文件；恢复会验证附件大小、CRC、SHA-256、MIME、路径与所属笔记，并恢复到本地应用私有目录。仍兼容旧版 v1 及未含图片数组的旧 v2 ZIP；重复笔记跳过时，其附件也跳过。数据库从 v8→v9 非破坏迁移新增图片附件表，不改动既有笔记、录音或链接记录。
 - 编辑器可使用系统 Photo Picker 选图或系统相机拍照，原图复制到应用私有存储并关联笔记；中文 OCR 使用 APK 内置 ML Kit 模型在设备上处理，展示进度、无文字和失败重试，只有用户确认后才插入正文。图片与识别文本不由应用上传；ML Kit SDK 可能联系 Google 获取更新/兼容信息并发送性能/使用统计，编辑器会明确披露。
+- 编辑器提供独立 AI 总结/改写入口，包含长笔记总结、核心观点、重点列表、摘要、结构整理，以及优化表达、调整结构、纠正语句、转条目、精简和扩展。每次请求只在用户确认后把当前标题、正文和所选任务发送到用户配置的 HTTPS Chat Completions-compatible 服务；附件不发送。结果先预览，用户可明确选择替换、保留原文追加、复制或放弃；预览后本地正文有变化时拒绝覆盖。API Key 使用 Android Keystore 加密保存在应用私有且不进入备份的文件中；普通笔记不依赖网络或 AI。
 - 支持离线稳定 ID 内部链接（`[[note:<id>|标题]]`）、反向链接、点击跳转和快速创建；唯一匹配的 `[[标题]]` 会转成 ID 链接，重名不误连。目标在回收站或已永久删除时会显示状态，改名不会破链；可从 ZIP 恢复链接并处理 ID 冲突。
 - 可从主列表“数据”菜单打开笔记关系图；使用稳定 ID 链接行绘制真实笔记节点和带方向箭头的链接，支持选中、显式打开、拖动节点、平移画布、双指/按钮缩放、适配全部和重置视图。提供含全部笔记及链接的可访问列表替代视图，并显示回收站与已永久删除目标状态；图查询仅在图页订阅，后台构建且画布按视口裁剪。
 - 置顶重排与标记状态变化有轻量动效；系统减少动画时直接到达同一最终状态。列表滚动时 FAB 会收窄/展开；支持动态色、浅/深主题、TalkBack 和系统字体缩放。
@@ -46,6 +47,10 @@ PRD 3.11 独立 Debug APK：包名 `com.ayato.notes`、versionName `0.1.0`、ver
 PRD 3.12 图片附件与中文 OCR 批次 clean Debug 构建成功；132 项 JVM 测试通过（0 失败、0 错误、0 跳过），AndroidTest Kotlin 源码编译成功。测试覆盖图片文件大小/MIME/文件头/SHA-256、ZIP CRC/路径/重复条目/附件总数限制、旧 ZIP v1 与旧 v2 兼容，以及实际 ZIP 恢复到独立 Room 数据库和 app-private 文件目录后的图片字节/元数据往返与软删除、永久删除生命周期。Room v8→v9 采用只新增图片附件表的非破坏迁移。真实设备相机、Photo Picker、OCR 识别准确度/性能和 MigrationTestHelper 未实测；当前 ARM64 环境的 adb 为 x86-64，无法运行设备级测试。
 
 PRD 3.12 独立 Debug APK：包名 `com.ayato.notes`、versionName `0.1.0`、versionCode `1`，大小 68,118,320 bytes；APK ZIP 完整性、Android Debug v2 签名及包名/版本已核验，SHA-256：`c7853a2c34f81d518dab3f22bb3565c2e5aaeb50513364d375207b31418d101c`。clean 构建与验证记录见 `deliverables/noteflow-image-ocr-final-verification-20261227.log`。
+
+PRD 3.13/3.14 AI 总结与改写批次 clean Debug 构建成功；145 项 JVM 测试通过（0 失败、0 错误、0 跳过），AndroidTest Kotlin 源码编译成功。测试覆盖 11 种操作、提示词/外发配置校验、通用请求与响应解析、用户确认前不调用 Provider、预览前不改正文、替换/追加/撤销、取消、陈旧预览保护及模拟网络失败后离线编辑保存。本批没有新增数据库表或迁移。真实 AI 服务请求与 Android Keystore 设备级读写未执行：用户尚未配置服务地址/模型/API Key，测试使用本地替身；设备测试仍受当前 ARM64 主机与 x86-64 adb 不兼容限制。当前 Provider 可连接用户选择的 HTTPS Chat Completions-compatible 端点，其他协议可通过 AiProvider 接口扩展。
+
+PRD 3.13/3.14 独立 Debug APK：包名 `com.ayato.notes`、versionName `0.1.0`、versionCode `1`，大小 68,167,535 bytes；APK ZIP 完整性、Android Debug v2 签名和包名/版本已核验，SHA-256：`fba83705810691503f60326406a595fecadddee81526f5bc34720113c6c3f1bf`。构建与验证记录见 `deliverables/noteflow-ai-summary-rewrite-verification-20261227.log`。
 
 PRD 3.10 稳定 ID 内部链接批次 clean Debug 构建成功；114 项 JVM 测试通过（0 失败、0 错误、0 跳过），AndroidTest Kotlin 源码编译成功。测试覆盖唯一标题自动转链、显式 ID 在标题变化后保持稳定、非法链接 URI、编辑器自动转链、ZIP/Room 往返及 ID 冲突处理。实际 ZIP 导入干净 Room 数据库后核对笔记字段与关系；按 v7 schema 建立的 SQLite 空库和含笔记/音频数据的数据库执行 v7→v8 迁移 DDL 后，原记录逐项不变且外键检查通过。Room MigrationTestHelper AndroidTest 源码也已编译，但未在设备执行：当前主机为 ARM64，随附 adb 是 x86-64。
 
@@ -89,4 +94,4 @@ b8af5cde682228945e8de2fcd0a26b9014aeed656ac57695554f55f6e945c58f
 - Jetpack Compose、Material 3、Room 3.0.3、KSP
 - minSdk 26、targetSdk 36、compileSdk API 37 minor API 1
 
-数据流为 Room DAO → Repository → ViewModel / StateFlow → Compose。应用不提供账号、云同步或图片/OCR 内容上传；随 APK 打包的 ML Kit SDK 可能连接 Google 获取更新/兼容信息并发送性能/使用统计。
+数据流为 Room DAO → Repository → ViewModel / StateFlow → Compose。应用不提供账号或云同步；图片/OCR 内容由应用不上传。AI 笔记标题和正文只在用户每次确认后发送到自行配置的外部服务，服务方的数据保留和使用方式以其政策为准；随 APK 打包的 ML Kit SDK 可能连接 Google 获取更新/兼容信息并发送性能/使用统计。

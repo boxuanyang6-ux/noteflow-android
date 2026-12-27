@@ -1,6 +1,14 @@
 package com.ayato.notes.ui
 
 import androidx.lifecycle.SavedStateHandle
+import com.ayato.notes.ai.AiAssistantStatus
+import com.ayato.notes.ai.AiOperation
+import com.ayato.notes.ai.AiPrompt
+import com.ayato.notes.ai.AiProvider
+import com.ayato.notes.ai.AiProviderConfig
+import com.ayato.notes.ai.AiResultPlacement
+import com.ayato.notes.ai.AiSettingsStore
+import com.ayato.notes.ai.AiApplyResult
 import com.ayato.notes.data.Note
 import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.NoteLinkCandidate
@@ -611,10 +619,147 @@ class EditorViewModelTest {
         assertEquals(listOf(original), repository.deletedNotes.value)
     }
 
-    private fun newEditor(initialNoteId: Long? = null): EditorViewModel {
+    @Test
+    fun aiDoesNotSendBeforeConsentAndOnlyWritesAfterPreviewAcceptance() = runTest(dispatcher) {
+        val provider = FakeAiProvider("简短摘要")
+        val store = FakeAiSettingsStore()
+        val editor = newEditor(aiSettingsStore = store, aiProvider = provider)
+        editor.onTitleChanged("Meeting")
+        editor.onBodyChanged("Original notes")
+        advanceTimeBy(400)
+        runCurrent()
+
+        assertTrue(editor.prepareAiOperation(AiOperation.ABSTRACT, "Meeting", "Original notes"))
+        assertEquals(AiAssistantStatus.DISCLOSURE_REQUIRED, editor.uiState.value.aiAssistant.status)
+        assertEquals(0, provider.callCount)
+        assertEquals("Original notes", editor.uiState.value.body)
+
+        editor.confirmAiOperation()
+        advanceUntilIdle()
+
+        assertEquals(1, provider.callCount)
+        assertEquals(AiAssistantStatus.PREVIEW, editor.uiState.value.aiAssistant.status)
+        assertEquals("Original notes", editor.uiState.value.body)
+        assertEquals(AiApplyResult.APPLIED, editor.applyAiResult(AiResultPlacement.APPEND))
+        assertTrue(editor.uiState.value.body.startsWith("Original notes"))
+        assertTrue(editor.uiState.value.body.contains("## 生成摘要\n\n简短摘要"))
+        advanceTimeBy(400)
+        runCurrent()
+        assertEquals(editor.uiState.value.body, repository.notes.value.single().body)
+    }
+
+    @Test
+    fun rewriteCanOnlyReplaceAfterExplicitAcceptanceAndUndoRestoresOriginal() = runTest(dispatcher) {
+        val original = Note(id = 88L, title = "Draft", body = "Original wording", updatedAt = 10L, createdAt = 2L)
+        repository.notes.value = listOf(original)
+        val editor = newEditor(
+            initialNoteId = 88L,
+            aiSettingsStore = FakeAiSettingsStore(),
+            aiProvider = FakeAiProvider("Improved wording")
+        )
+        advanceUntilIdle()
+
+        editor.prepareAiOperation(AiOperation.REFINE_EXPRESSION, original.title, original.body)
+        editor.confirmAiOperation()
+        advanceUntilIdle()
+
+        assertEquals("Original wording", editor.uiState.value.body)
+        assertEquals(AiApplyResult.APPLIED, editor.applyAiResult(AiResultPlacement.REPLACE))
+        assertEquals("Improved wording", editor.uiState.value.body)
+        assertTrue(editor.undoBody())
+        assertEquals("Original wording", editor.uiState.value.body)
+    }
+
+    @Test
+    fun dismissingAiPreviewLeavesBodyUntouched() = runTest(dispatcher) {
+        val editor = newEditor(
+            aiSettingsStore = FakeAiSettingsStore(),
+            aiProvider = FakeAiProvider("Generated copy")
+        )
+        editor.onBodyChanged("Keep original")
+        advanceTimeBy(400)
+        runCurrent()
+
+        editor.prepareAiOperation(AiOperation.SHORTEN, "", "Keep original")
+        editor.confirmAiOperation()
+        advanceUntilIdle()
+        editor.dismissAiAssistant()
+
+        assertEquals("Keep original", editor.uiState.value.body)
+        assertEquals(AiAssistantStatus.IDLE, editor.uiState.value.aiAssistant.status)
+    }
+
+    @Test
+    fun stalePreviewCannotOverwriteTextEditedAfterGeneration() = runTest(dispatcher) {
+        val editor = newEditor(
+            aiSettingsStore = FakeAiSettingsStore(),
+            aiProvider = FakeAiProvider("Old result")
+        )
+        editor.onBodyChanged("Original")
+        advanceTimeBy(400)
+        runCurrent()
+        editor.prepareAiOperation(AiOperation.SHORTEN, "", "Original")
+        editor.confirmAiOperation()
+        advanceUntilIdle()
+        editor.onBodyChanged("New local edit")
+
+        assertEquals(AiApplyResult.SOURCE_CHANGED, editor.applyAiResult(AiResultPlacement.REPLACE))
+        assertEquals("New local edit", editor.uiState.value.body)
+        assertTrue(editor.uiState.value.aiAssistant.error.orEmpty().contains("已更改"))
+    }
+
+    @Test
+    fun networkFailureDoesNotBlockOrdinaryOfflineEditingAndSaving() = runTest(dispatcher) {
+        val editor = newEditor(
+            aiSettingsStore = FakeAiSettingsStore(),
+            aiProvider = FakeAiProvider(failure = IllegalStateException("offline"))
+        )
+        editor.onBodyChanged("Before AI")
+        advanceTimeBy(400)
+        runCurrent()
+        editor.prepareAiOperation(AiOperation.EXTRACT_CORE_IDEAS, "", "Before AI")
+        editor.confirmAiOperation()
+        advanceUntilIdle()
+
+        assertEquals(AiAssistantStatus.FAILED, editor.uiState.value.aiAssistant.status)
+        editor.onBodyChanged("Offline edit still saves")
+        advanceTimeBy(400)
+        runCurrent()
+
+        assertEquals("Offline edit still saves", repository.notes.value.single().body)
+    }
+
+    private fun newEditor(
+        initialNoteId: Long? = null,
+        aiSettingsStore: AiSettingsStore = FakeAiSettingsStore(),
+        aiProvider: AiProvider = FakeAiProvider("AI result")
+    ): EditorViewModel {
         val handle = SavedStateHandle()
         initialNoteId?.let { handle[EditorViewModel.NOTE_ID_STATE_KEY] = it }
-        return EditorViewModel(repository, handle)
+        return EditorViewModel(repository, handle, aiSettingsStore, aiProvider, dispatcher)
+    }
+
+    private class FakeAiSettingsStore : AiSettingsStore {
+        private var currentConfig = AiProviderConfig("https://example.test/v1/chat/completions", "test-model")
+        private var currentKey: String? = null
+        override fun loadConfig() = currentConfig
+        override fun saveConfig(config: AiProviderConfig) { currentConfig = config }
+        override fun hasApiKey() = currentKey != null
+        override fun loadApiKey() = currentKey
+        override fun saveApiKey(apiKey: String) { currentKey = apiKey }
+        override fun clearApiKey() { currentKey = null }
+    }
+
+    private class FakeAiProvider(
+        private val result: String = "AI result",
+        private val failure: Exception? = null
+    ) : AiProvider {
+        var callCount = 0
+        override suspend fun generate(config: AiProviderConfig, apiKey: String?, prompt: AiPrompt): String {
+            callCount += 1
+            failure?.let { throw it }
+            return result
+        }
     }
 
     private fun requireChanged(result: PinChangeResult): PinChange =

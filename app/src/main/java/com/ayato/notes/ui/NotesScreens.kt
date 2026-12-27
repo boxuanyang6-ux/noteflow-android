@@ -144,6 +144,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.ayato.notes.ai.AndroidAiSettingsStore
 import com.ayato.notes.data.Note
 import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.NoteLinkSyntax
@@ -413,6 +414,7 @@ fun NotesRoot(
 ) {
     val context = LocalContext.current
     val searchHistoryStore = remember(context) { SharedPreferencesSearchHistoryStore(context) }
+    val aiSettingsStore = remember(context) { AndroidAiSettingsStore(context) }
     val notesViewModel: NotesViewModel = viewModel(
         factory = NotesViewModelFactory(repository, searchHistoryStore)
     )
@@ -768,7 +770,7 @@ fun NotesRoot(
                     val editorKey = "editor-$editorSession"
                     val editorViewModel: EditorViewModel = viewModel(
                         key = editorKey,
-                        factory = EditorViewModelFactory(repository, selectedNoteId)
+                        factory = EditorViewModelFactory(repository, selectedNoteId, aiSettingsStore)
                     )
                     EditorScreen(
                         viewModel = editorViewModel,
@@ -1934,6 +1936,7 @@ private fun EditorScreen(
                 },
                 title = { Text("笔记", style = MaterialTheme.typography.titleLarge) },
                 actions = {
+                    AiAssistantEntryButton(state = state, viewModel = viewModel)
                     SaveStatusLabel(status = state.saveStatus, isLoading = state.isLoading, onRetry = viewModel::retrySave)
                     if (state.noteId != null) {
                         Box {

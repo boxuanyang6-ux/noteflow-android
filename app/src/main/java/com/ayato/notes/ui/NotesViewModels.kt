@@ -9,6 +9,17 @@ import androidx.lifecycle.SavedStateHandle
 import androidx.lifecycle.createSavedStateHandle
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.CreationExtras
+import com.ayato.notes.ai.AiApplyResult
+import com.ayato.notes.ai.AiAssistantStatus
+import com.ayato.notes.ai.AiAssistantUiState
+import com.ayato.notes.ai.AiOperation
+import com.ayato.notes.ai.AiPromptBuilder
+import com.ayato.notes.ai.AiProvider
+import com.ayato.notes.ai.AiProviderConfig
+import com.ayato.notes.ai.AiResultPlacement
+import com.ayato.notes.ai.AiSettingsStore
+import com.ayato.notes.ai.EmptyAiSettingsStore
+import com.ayato.notes.ai.OpenAiCompatibleProvider
 import com.ayato.notes.data.Note
 import com.ayato.notes.data.AudioAttachment
 import com.ayato.notes.data.ImageAttachment
@@ -24,6 +35,7 @@ import com.ayato.notes.data.NotesRepository
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.delay
@@ -194,7 +206,8 @@ data class EditorUiState(
     val playingAttachmentId: String? = null,
     val voiceErrorMessage: String? = null,
     val outgoingNoteLinks: List<NoteLinkInfo> = emptyList(),
-    val noteBacklinks: List<NoteLinkInfo> = emptyList()
+    val noteBacklinks: List<NoteLinkInfo> = emptyList(),
+    val aiAssistant: AiAssistantUiState = AiAssistantUiState()
 )
 
 enum class ImageOcrStatus { IDLE, PROCESSING, READY, NO_TEXT, FAILED }
@@ -213,10 +226,14 @@ object EditorSavePolicy {
 
 class EditorViewModel(
     private val repository: NotesRepository,
-    private val savedStateHandle: SavedStateHandle
+    private val savedStateHandle: SavedStateHandle,
+    private val aiSettingsStore: AiSettingsStore = EmptyAiSettingsStore,
+    private val aiProvider: AiProvider = OpenAiCompatibleProvider(),
+    private val aiIoDispatcher: CoroutineDispatcher = Dispatchers.IO
 ) : ViewModel() {
     internal companion object {
         const val NOTE_ID_STATE_KEY = "editor_note_id"
+        private const val MAX_AI_ERROR_LENGTH = 500
     }
 
     private val initialNoteId: Long? = savedStateHandle.get(NOTE_ID_STATE_KEY)
@@ -232,6 +249,8 @@ class EditorViewModel(
     private var recordingTimerJob: Job? = null
     private var mediaPlayer: MediaPlayer? = null
     private var noteLinksJob: Job? = null
+    private var aiGenerationJob: Job? = null
+    private var aiGenerationToken = 0L
 
     private fun observeNoteLinks(noteId: Long) {
         noteLinksJob?.cancel()
@@ -249,6 +268,12 @@ class EditorViewModel(
     }
 
     init {
+        val initialAiState = _uiState.value.aiAssistant
+        val aiConfig = runCatching { aiSettingsStore.loadConfig() }.getOrDefault(AiProviderConfig())
+        val hasAiKey = runCatching { aiSettingsStore.hasApiKey() }.getOrDefault(false)
+        _uiState.value = _uiState.value.copy(
+            aiAssistant = initialAiState.copy(config = aiConfig, hasSavedApiKey = hasAiKey)
+        )
         viewModelScope.launchSafely {
             repository.observeTags().collect { availableTags ->
                 val current = _uiState.value
@@ -278,7 +303,8 @@ class EditorViewModel(
                             availableTags = _uiState.value.availableTags,
                             selectedTagIds = note.tags.mapNotNull(Tag::id).toSet(),
                             isLoading = false,
-                            saveStatus = SaveStatus.SAVED
+                            saveStatus = SaveStatus.SAVED,
+                            aiAssistant = _uiState.value.aiAssistant
                         )
                         observeNoteLinks(initialNoteId)
                         refreshAudioAttachments(initialNoteId)
@@ -291,6 +317,149 @@ class EditorViewModel(
                 }
             }
         }
+    }
+
+    fun prepareAiOperation(operation: AiOperation, title: String, body: String): Boolean {
+        if (body.isBlank()) return false
+        val config = runCatching { aiSettingsStore.loadConfig() }.getOrDefault(AiProviderConfig())
+        val hasKey = runCatching { aiSettingsStore.hasApiKey() }.getOrDefault(false)
+        _uiState.value = _uiState.value.copy(
+            aiAssistant = AiAssistantUiState(
+                status = AiAssistantStatus.DISCLOSURE_REQUIRED,
+                operation = operation,
+                sourceTitle = title,
+                sourceBody = body,
+                config = config,
+                hasSavedApiKey = hasKey
+            )
+        )
+        return true
+    }
+
+    fun confirmAiOperation() {
+        val request = _uiState.value.aiAssistant
+        val operation = request.operation ?: return
+        if (request.status != AiAssistantStatus.DISCLOSURE_REQUIRED) return
+        request.config.validationError()?.let { message ->
+            _uiState.value = _uiState.value.copy(
+                aiAssistant = request.copy(status = AiAssistantStatus.FAILED, error = message)
+            )
+            return
+        }
+
+        aiGenerationJob?.cancel()
+        val token = ++aiGenerationToken
+        _uiState.value = _uiState.value.copy(
+            aiAssistant = request.copy(status = AiAssistantStatus.GENERATING, error = null)
+        )
+        aiGenerationJob = viewModelScope.launchSafely {
+            try {
+                val apiKey = withContext(aiIoDispatcher) { aiSettingsStore.loadApiKey() }
+                val result = aiProvider.generate(
+                    request.config,
+                    apiKey,
+                    AiPromptBuilder.build(operation, request.sourceTitle, request.sourceBody)
+                ).trim()
+                if (token != aiGenerationToken) return@launchSafely
+                if (result.isBlank()) error("AI 服务返回了空结果。")
+                _uiState.value = _uiState.value.copy(
+                    aiAssistant = request.copy(
+                        status = AiAssistantStatus.PREVIEW,
+                        result = result,
+                        error = null
+                    )
+                )
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                if (token != aiGenerationToken) return@launchSafely
+                _uiState.value = _uiState.value.copy(
+                    aiAssistant = request.copy(
+                        status = AiAssistantStatus.FAILED,
+                        error = error.message?.take(MAX_AI_ERROR_LENGTH)
+                            ?.takeIf(String::isNotBlank) ?: "AI 操作失败，请检查配置或网络后重试。"
+                    )
+                )
+            }
+        }
+    }
+
+    fun retryAiOperation() {
+        val current = _uiState.value.aiAssistant
+        if (current.status != AiAssistantStatus.FAILED || current.operation == null) return
+        _uiState.value = _uiState.value.copy(
+            aiAssistant = current.copy(status = AiAssistantStatus.DISCLOSURE_REQUIRED, error = null)
+        )
+    }
+
+    fun dismissAiAssistant() {
+        aiGenerationToken += 1
+        aiGenerationJob?.cancel()
+        aiGenerationJob = null
+        val current = _uiState.value.aiAssistant
+        _uiState.value = _uiState.value.copy(
+            aiAssistant = AiAssistantUiState(
+                config = current.config,
+                hasSavedApiKey = current.hasSavedApiKey
+            )
+        )
+    }
+
+    fun saveAiProviderSettings(config: AiProviderConfig, apiKey: String): String? {
+        val normalized = AiProviderConfig(config.endpoint.trim(), config.model.trim())
+        normalized.validationError()?.let { return it }
+        return try {
+            if (apiKey.isNotBlank()) aiSettingsStore.saveApiKey(apiKey)
+            aiSettingsStore.saveConfig(normalized)
+            val current = _uiState.value
+            _uiState.value = current.copy(
+                aiAssistant = current.aiAssistant.copy(
+                    config = normalized,
+                    hasSavedApiKey = aiSettingsStore.hasApiKey(),
+                    error = null
+                )
+            )
+            null
+        } catch (error: Exception) {
+            error.message?.takeIf(String::isNotBlank) ?: "无法保存 AI 服务设置。"
+        }
+    }
+
+    fun clearAiApiKey() {
+        runCatching { aiSettingsStore.clearApiKey() }.onSuccess {
+            val current = _uiState.value
+            _uiState.value = current.copy(
+                aiAssistant = current.aiAssistant.copy(hasSavedApiKey = false)
+            )
+        }
+    }
+
+    fun applyAiResult(placement: AiResultPlacement): AiApplyResult {
+        val current = _uiState.value
+        val request = current.aiAssistant
+        if (request.status != AiAssistantStatus.PREVIEW || request.operation == null || request.result.isBlank()) {
+            return AiApplyResult.NO_PREVIEW
+        }
+        if (current.title != request.sourceTitle || current.body != request.sourceBody) {
+            _uiState.value = current.copy(
+                aiAssistant = request.copy(error = "预览后笔记内容已更改。为避免覆盖新内容，请复制结果或重新生成。")
+            )
+            return AiApplyResult.SOURCE_CHANGED
+        }
+        val updatedBody = when (placement) {
+            AiResultPlacement.REPLACE -> request.result
+            AiResultPlacement.APPEND -> buildString {
+                append(current.body.trimEnd())
+                if (isNotEmpty()) append("\n\n")
+                append("## ")
+                append(request.operation.label)
+                append("\n\n")
+                append(request.result)
+            }
+        }
+        onBodyChanged(updatedBody, coalesceTyping = false)
+        dismissAiAssistant()
+        return AiApplyResult.APPLIED
     }
 
     fun onTitleChanged(value: String) {
@@ -869,6 +1038,8 @@ class EditorViewModel(
     override fun onCleared() {
         cancelVoiceRecording()
         stopAudioPlayback()
+        aiGenerationToken += 1
+        aiGenerationJob?.cancel()
         super.onCleared()
     }
 }
@@ -886,7 +1057,9 @@ class NotesViewModelFactory(
 
 class EditorViewModelFactory(
     private val repository: NotesRepository,
-    private val noteId: Long?
+    private val noteId: Long?,
+    private val aiSettingsStore: AiSettingsStore = EmptyAiSettingsStore,
+    private val aiProvider: AiProvider = OpenAiCompatibleProvider()
 ) : ViewModelProvider.Factory {
     @Suppress("UNCHECKED_CAST")
     override fun <T : ViewModel> create(modelClass: Class<T>): T {
@@ -906,7 +1079,7 @@ class EditorViewModelFactory(
     @Suppress("UNCHECKED_CAST")
     private fun <T : ViewModel> createEditor(modelClass: Class<T>, savedStateHandle: SavedStateHandle): T {
         if (!modelClass.isAssignableFrom(EditorViewModel::class.java)) error("Unknown ViewModel: ${modelClass.name}")
-        return EditorViewModel(repository, savedStateHandle) as T
+        return EditorViewModel(repository, savedStateHandle, aiSettingsStore, aiProvider) as T
     }
 }
 
