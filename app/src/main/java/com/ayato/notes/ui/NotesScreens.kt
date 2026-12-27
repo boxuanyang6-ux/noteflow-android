@@ -142,6 +142,7 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.ayato.notes.data.Note
 import com.ayato.notes.data.NoteColor
+import com.ayato.notes.data.NoteLinkSyntax
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
 import com.ayato.notes.data.Tag
@@ -408,10 +409,12 @@ fun NotesRoot(
     val notesViewModel: NotesViewModel = viewModel(
         factory = NotesViewModelFactory(repository, searchHistoryStore)
     )
+    val activeNotes by notesViewModel.notes.collectAsStateWithLifecycle()
     var currentScreen by rememberSaveable { mutableStateOf(AppScreen.NOTES) }
     var selectedNoteId by rememberSaveable { mutableStateOf<Long?>(null) }
     var editorOrigin by rememberSaveable { mutableStateOf(AppScreen.NOTES) }
     var editorSession by rememberSaveable { mutableIntStateOf(0) }
+    var editorBackStack by rememberSaveable { mutableStateOf(emptyList<Long>()) }
     val searchListState = rememberLazyListState()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -751,13 +754,32 @@ fun NotesRoot(
                     EditorScreen(
                         viewModel = editorViewModel,
                         backLabel = editorBackLabel(editorOrigin),
+                        activeNotes = activeNotes,
                         onNoteIdAvailable = { id -> selectedNoteId = id },
+                        onOpenLinkedNote = { targetId, sourceId ->
+                            if (targetId != selectedNoteId) {
+                                val fromId = sourceId ?: selectedNoteId
+                                if (fromId != null && fromId != targetId) editorBackStack = editorBackStack + fromId
+                                selectedNoteId = targetId
+                                editorSession += 1
+                            }
+                        },
+                        onLinkedNoteError = { message -> scope.launch { snackbarHostState.showSnackbar(message) } },
                         onBack = {
                             scope.launch {
-                                if (editorViewModel.flush()) currentScreen = editorBackTarget(editorOrigin)
+                                if (editorViewModel.flush()) {
+                                    if (editorBackStack.isNotEmpty()) {
+                                        selectedNoteId = editorBackStack.last()
+                                        editorBackStack = editorBackStack.dropLast(1)
+                                        editorSession += 1
+                                    } else {
+                                        currentScreen = editorBackTarget(editorOrigin)
+                                    }
+                                }
                             }
                         },
                         onDeleted = { deleted ->
+                            editorBackStack = emptyList()
                             currentScreen = AppScreen.NOTES
                             scope.launch { showDeleteUndoSnackbar(deleted) }
                         },
@@ -1809,7 +1831,10 @@ private fun SearchHint(title: String, subtitle: String, modifier: Modifier = Mod
 private fun EditorScreen(
     viewModel: EditorViewModel,
     backLabel: String,
+    activeNotes: List<Note>,
     onNoteIdAvailable: (Long) -> Unit,
+    onOpenLinkedNote: (Long, Long?) -> Unit,
+    onLinkedNoteError: (String) -> Unit,
     onBack: () -> Unit,
     onDeleted: (Note) -> Unit,
     onDeleteFailed: () -> Unit,
@@ -1837,6 +1862,11 @@ private fun EditorScreen(
     }
     var menuExpanded by remember { mutableStateOf(false) }
     var exportDialogVisible by rememberSaveable(state.noteId) { mutableStateOf(false) }
+    var showNoteLinkPicker by rememberSaveable(state.noteId) { mutableStateOf(false) }
+    var noteLinkSearch by rememberSaveable(state.noteId) { mutableStateOf("") }
+    var showCreateLinkedNoteDialog by rememberSaveable(state.noteId) { mutableStateOf(false) }
+    var newLinkedNoteTitle by rememberSaveable(state.noteId) { mutableStateOf("") }
+    var noteLinkCreationError by rememberSaveable(state.noteId) { mutableStateOf<String?>(null) }
     LaunchedEffect(state.noteId) {
         state.noteId?.let(onNoteIdAvailable)
     }
@@ -1946,6 +1976,23 @@ private fun EditorScreen(
             fun format(action: (String, Int, Int) -> MarkdownEditResult) {
                 val selection = bodyFieldValue.selection
                 applyEdit(action(bodyFieldValue.text, selection.start, selection.end))
+            }
+
+            fun insertNoteLink(targetId: Long, title: String) {
+                val value = bodyFieldValue
+                val start = minOf(value.selection.start, value.selection.end).coerceIn(0, value.text.length)
+                val end = maxOf(value.selection.start, value.selection.end).coerceIn(0, value.text.length)
+                val link = NoteLinkSyntax.format(targetId, title)
+                val updated = value.text.replaceRange(start, end, link)
+                val caret = start + link.length
+                applyEdit(MarkdownEditResult(updated, caret, caret))
+            }
+
+            fun openLinkedNote(targetId: Long) {
+                scope.launch {
+                    if (viewModel.flush()) onOpenLinkedNote(targetId, viewModel.uiState.value.noteId)
+                    else onLinkedNoteError("当前笔记尚未保存，请稍后重试")
+                }
             }
 
             fun insertChecklistItem() {
@@ -2083,6 +2130,7 @@ private fun EditorScreen(
                         Tool("有序列表") { format(MarkdownEditorActions::orderedList) }
                         Tool("代码块") { format(MarkdownEditorActions::codeBlock) }
                         Tool("链接") { format(MarkdownEditorActions::link) }
+                        Tool("笔记链接") { showNoteLinkPicker = true }
                         Tool("任务") { insertChecklistItem() }
                         Tool("撤销", state.canUndoBody) { if (viewModel.undoBody()) Unit }
                         Tool("恢复", state.canRedoBody) { if (viewModel.redoBody()) Unit }
@@ -2151,6 +2199,59 @@ private fun EditorScreen(
                                     }
                                     TextButton(onClick = { scope.launch { viewModel.deleteAudioAttachment(attachment.id) } }) {
                                         Text("删除")
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if (state.outgoingNoteLinks.isNotEmpty() || state.noteBacklinks.isNotEmpty()) {
+                    item {
+                        Column(
+                            modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
+                            verticalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            if (state.outgoingNoteLinks.isNotEmpty()) {
+                                Text("链接到", style = MaterialTheme.typography.titleSmall)
+                                state.outgoingNoteLinks.forEach { link ->
+                                    val label = link.resolvedTargetTitle?.ifBlank { "无标题笔记" } ?: link.targetTitleAtLink
+                                    val status = when {
+                                        link.resolvedTargetTitle == null -> "目标已永久删除"
+                                        link.targetIsDeleted == true -> "在回收站"
+                                        else -> "打开"
+                                    }
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                                            .clickable {
+                                                when {
+                                                    link.resolvedTargetTitle == null -> onLinkedNoteError("“$label”已被永久删除")
+                                                    link.targetIsDeleted == true -> onLinkedNoteError("“$label”在回收站中，恢复后即可打开")
+                                                    else -> openLinkedNote(link.targetNoteId)
+                                                }
+                                            }.padding(horizontal = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(label, modifier = Modifier.weight(1f), color = MaterialTheme.colorScheme.primary, maxLines = 1)
+                                        Text(status, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
+                                }
+                            }
+                            if (state.noteBacklinks.isNotEmpty()) {
+                                Text("反向链接", style = MaterialTheme.typography.titleSmall)
+                                state.noteBacklinks.forEach { link ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth().heightIn(min = 44.dp)
+                                            .clickable { openLinkedNote(link.sourceNoteId) }
+                                            .padding(horizontal = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Text(
+                                            link.sourceTitle?.ifBlank { "无标题笔记" } ?: "无标题笔记",
+                                            modifier = Modifier.weight(1f),
+                                            color = MaterialTheme.colorScheme.primary,
+                                            maxLines = 1
+                                        )
+                                        Text("打开", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                     }
                                 }
                             }
@@ -2232,10 +2333,106 @@ private fun EditorScreen(
                         MarkdownPreviewBlock(
                             block = block,
                             foreground = noteColorForeground(state.colorKey, state.customColorArgb),
-                            onTaskToggled = viewModel::onChecklistItemToggled
+                            onTaskToggled = viewModel::onChecklistItemToggled,
+                            onNoteLinkClicked = { targetId ->
+                                scope.launch {
+                                    val target = viewModel.resolveNoteLinkTarget(targetId)
+                                    when {
+                                        target == null -> onLinkedNoteError("此笔记链接的目标已永久删除")
+                                        target.isDeleted -> onLinkedNoteError("“${target.title.ifBlank { "无标题笔记" }}”在回收站中，恢复后即可打开")
+                                        !viewModel.flush() -> onLinkedNoteError("当前笔记尚未保存，请稍后重试")
+                                        else -> onOpenLinkedNote(targetId, viewModel.uiState.value.noteId)
+                                    }
+                                }
+                            }
                         )
                     }
                 }
+            }
+            if (showNoteLinkPicker) {
+                val candidates = activeNotes.filter { note ->
+                    note.id != state.noteId && note.title.contains(noteLinkSearch.trim(), ignoreCase = true)
+                }
+                AlertDialog(
+                    onDismissRequest = { showNoteLinkPicker = false },
+                    title = { Text("插入笔记链接") },
+                    text = {
+                        Column {
+                            OutlinedTextField(
+                                value = noteLinkSearch,
+                                onValueChange = { noteLinkSearch = it },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("查找笔记") },
+                                singleLine = true
+                            )
+                            Spacer(Modifier.height(8.dp))
+                            if (candidates.isEmpty()) {
+                                Text("没有匹配的笔记；可以新建并插入链接。", color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            } else {
+                                LazyColumn(modifier = Modifier.heightIn(max = 300.dp)) {
+                                    items(candidates, key = { it.id ?: it.title.hashCode().toLong() }) { note ->
+                                        TextButton(
+                                            onClick = {
+                                                val targetId = note.id
+                                                if (targetId != null) {
+                                                    insertNoteLink(targetId, note.title.ifBlank { "无标题笔记" })
+                                                    showNoteLinkPicker = false
+                                                }
+                                            },
+                                            modifier = Modifier.fillMaxWidth()
+                                        ) {
+                                            Text(note.title.ifBlank { "无标题笔记" }, modifier = Modifier.fillMaxWidth(), maxLines = 1)
+                                        }
+                                    }
+                                }
+                            }
+                            TextButton(
+                                onClick = {
+                                    showNoteLinkPicker = false
+                                    showCreateLinkedNoteDialog = true
+                                }
+                            ) { Text("新建笔记并插入链接") }
+                        }
+                    },
+                    confirmButton = { TextButton(onClick = { showNoteLinkPicker = false }) { Text("完成") } }
+                )
+            }
+            if (showCreateLinkedNoteDialog) {
+                AlertDialog(
+                    onDismissRequest = { showCreateLinkedNoteDialog = false },
+                    title = { Text("新建链接目标") },
+                    text = {
+                        Column {
+                            OutlinedTextField(
+                                value = newLinkedNoteTitle,
+                                onValueChange = { newLinkedNoteTitle = it; noteLinkCreationError = null },
+                                modifier = Modifier.fillMaxWidth(),
+                                label = { Text("新笔记标题") },
+                                singleLine = true
+                            )
+                            noteLinkCreationError?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            scope.launch {
+                                try {
+                                    val target = viewModel.createNoteLinkTarget(newLinkedNoteTitle)
+                                    val targetId = checkNotNull(target.id)
+                                    insertNoteLink(targetId, target.title.ifBlank { "无标题笔记" })
+                                    newLinkedNoteTitle = ""
+                                    showCreateLinkedNoteDialog = false
+                                    noteLinkCreationError = null
+                                } catch (cancelled: CancellationException) {
+                                    throw cancelled
+                                } catch (error: Exception) {
+                                    noteLinkCreationError = error.message ?: "无法创建链接笔记，请重试。"
+                                }
+                            }
+                        }) { Text("创建并插入") }
+                    },
+                    dismissButton = { TextButton(onClick = { showCreateLinkedNoteDialog = false }) { Text("取消") } }
+                )
             }
             if (exportDialogVisible) {
                 AlertDialog(
@@ -2268,7 +2465,8 @@ private fun EditorScreen(
 private fun MarkdownPreviewBlock(
     block: MarkdownBlock,
     foreground: Color,
-    onTaskToggled: (Int) -> Unit
+    onTaskToggled: (Int) -> Unit,
+    onNoteLinkClicked: (Long) -> Unit
 ) {
     val linkColor = MaterialTheme.colorScheme.primary
     when (block) {
@@ -2281,23 +2479,23 @@ private fun MarkdownPreviewBlock(
                 5 -> MaterialTheme.typography.titleMedium
                 else -> MaterialTheme.typography.titleSmall
             }
-            MarkdownInlineText(block.text, style, foreground, linkColor)
+            MarkdownInlineText(block.text, style, foreground, linkColor, onNoteLinkClicked)
         }
-        is MarkdownBlock.Paragraph -> MarkdownInlineText(block.text, MaterialTheme.typography.bodyLarge, foreground, linkColor)
+        is MarkdownBlock.Paragraph -> MarkdownInlineText(block.text, MaterialTheme.typography.bodyLarge, foreground, linkColor, onNoteLinkClicked)
         is MarkdownBlock.Quote -> Row(
             modifier = Modifier.fillMaxWidth().padding(vertical = 4.dp),
             verticalAlignment = Alignment.CenterVertically
         ) {
             Box(Modifier.width(3.dp).heightIn(min = 28.dp).background(MaterialTheme.colorScheme.primary))
             Spacer(Modifier.width(10.dp))
-            MarkdownInlineText(block.text, MaterialTheme.typography.bodyLarge, foreground, linkColor)
+            MarkdownInlineText(block.text, MaterialTheme.typography.bodyLarge, foreground, linkColor, onNoteLinkClicked)
         }
         is MarkdownBlock.ListItem -> Row(
             modifier = Modifier.fillMaxWidth().padding(start = 8.dp),
             verticalAlignment = Alignment.Top
         ) {
             Text(block.marker, modifier = Modifier.width(30.dp), color = foreground)
-            MarkdownInlineText(block.text, MaterialTheme.typography.bodyLarge, foreground, linkColor)
+            MarkdownInlineText(block.text, MaterialTheme.typography.bodyLarge, foreground, linkColor, onNoteLinkClicked)
         }
         is MarkdownBlock.Task -> Row(
             modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp),
@@ -2310,7 +2508,7 @@ private fun MarkdownPreviewBlock(
                     contentDescription = "${if (block.checked) "取消完成" else "完成"}任务：${block.text.ifBlank { "新任务" }}"
                 }
             )
-            MarkdownInlineText(block.text, MaterialTheme.typography.bodyLarge, foreground, linkColor)
+            MarkdownInlineText(block.text, MaterialTheme.typography.bodyLarge, foreground, linkColor, onNoteLinkClicked)
         }
         is MarkdownBlock.Code -> Card(
             modifier = Modifier.fillMaxWidth(),
@@ -2338,22 +2536,29 @@ private fun MarkdownInlineText(
     markdown: String,
     style: androidx.compose.ui.text.TextStyle,
     foreground: Color,
-    linkColor: Color
+    linkColor: Color,
+    onNoteLinkClicked: (Long) -> Unit
 ) {
     val uriHandler = LocalUriHandler.current
     val annotated = remember(markdown, linkColor) { inlineMarkdownAnnotatedString(markdown, linkColor) }
     var layoutResult by remember { mutableStateOf<TextLayoutResult?>(null) }
     Text(
         text = annotated,
-        modifier = Modifier.fillMaxWidth().pointerInput(annotated, uriHandler) {
+        modifier = Modifier.fillMaxWidth().pointerInput(annotated, uriHandler, onNoteLinkClicked) {
             detectTapGestures { position ->
                 val offset = layoutResult?.getOffsetForPosition(position) ?: return@detectTapGestures
                 if (offset < annotated.length) {
-                    annotated.getStringAnnotations("URL", offset, offset + 1)
-                        .firstOrNull()
-                        ?.item
-                        ?.let(::safeExternalMarkdownUrl)
-                        ?.let { url -> runCatching { uriHandler.openUri(url) } }
+                    val noteId = annotated.getStringAnnotations("NOTE_ID", offset, offset + 1)
+                        .firstOrNull()?.item?.toLongOrNull()
+                    if (noteId != null) {
+                        onNoteLinkClicked(noteId)
+                    } else {
+                        annotated.getStringAnnotations("URL", offset, offset + 1)
+                            .firstOrNull()
+                            ?.item
+                            ?.let(::safeExternalMarkdownUrl)
+                            ?.let { url -> runCatching { uriHandler.openUri(url) } }
+                    }
                 }
             }
         },

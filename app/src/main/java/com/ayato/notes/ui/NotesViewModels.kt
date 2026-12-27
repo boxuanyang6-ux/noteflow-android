@@ -10,6 +10,8 @@ import androidx.lifecycle.viewmodel.CreationExtras
 import com.ayato.notes.data.Note
 import com.ayato.notes.data.AudioAttachment
 import com.ayato.notes.data.NoteColor
+import com.ayato.notes.data.NoteLinkInfo
+import com.ayato.notes.data.NoteLinkTargetStatus
 import com.ayato.notes.data.NoteUnavailableException
 import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
@@ -178,7 +180,9 @@ data class EditorUiState(
     val isRecordingPaused: Boolean = false,
     val recordingDurationMs: Long = 0,
     val playingAttachmentId: String? = null,
-    val voiceErrorMessage: String? = null
+    val voiceErrorMessage: String? = null,
+    val outgoingNoteLinks: List<NoteLinkInfo> = emptyList(),
+    val noteBacklinks: List<NoteLinkInfo> = emptyList()
 )
 
 object EditorSavePolicy {
@@ -213,6 +217,22 @@ class EditorViewModel(
     private var recordingSession: VoiceRecordingSession? = null
     private var recordingTimerJob: Job? = null
     private var mediaPlayer: MediaPlayer? = null
+    private var noteLinksJob: Job? = null
+
+    private fun observeNoteLinks(noteId: Long) {
+        noteLinksJob?.cancel()
+        noteLinksJob = viewModelScope.launchSafely {
+            kotlinx.coroutines.flow.combine(
+                repository.observeOutgoingNoteLinks(noteId),
+                repository.observeNoteBacklinks(noteId)
+            ) { outgoing, backlinks -> outgoing to backlinks }.collect { (outgoing, backlinks) ->
+                _uiState.value = _uiState.value.copy(
+                    outgoingNoteLinks = outgoing,
+                    noteBacklinks = backlinks
+                )
+            }
+        }
+    }
 
     init {
         viewModelScope.launchSafely {
@@ -246,6 +266,7 @@ class EditorViewModel(
                             isLoading = false,
                             saveStatus = SaveStatus.SAVED
                         )
+                        observeNoteLinks(initialNoteId)
                         refreshAudioAttachments(initialNoteId)
                     }
                 } catch (cancelled: CancellationException) {
@@ -461,16 +482,19 @@ class EditorViewModel(
                 )
                 val savedId = checkNotNull(saved.id) { "Repository upsert must return a note ID" }
                 savedStateHandle[NOTE_ID_STATE_KEY] = savedId
-                _uiState.value = _uiState.value.copy(
+                if (snapshot.noteId == null) observeNoteLinks(savedId)
+                val latest = _uiState.value
+                _uiState.value = latest.copy(
                     noteId = savedId,
+                    body = if (latest.version == snapshot.version) saved.body else latest.body,
                     updatedAt = saved.updatedAt,
                     createdAt = saved.createdAt,
                     isPinned = saved.isPinned,
                     colorKey = saved.colorKey,
                     customColorArgb = saved.customColorArgb,
                     selectedTagIds = saved.tags.mapNotNull(Tag::id).toSet(),
-                    savedVersion = maxOf(_uiState.value.savedVersion, snapshot.version),
-                    saveStatus = if (_uiState.value.version == snapshot.version) SaveStatus.SAVED else SaveStatus.SAVING
+                    savedVersion = maxOf(latest.savedVersion, snapshot.version),
+                    saveStatus = if (latest.version == snapshot.version) SaveStatus.SAVED else SaveStatus.SAVING
                 )
             }
             true
@@ -635,6 +659,45 @@ class EditorViewModel(
             false
         }
     }
+
+    suspend fun createNoteLinkTarget(title: String): Note {
+        check(flush()) { "请先保存当前笔记更改" }
+        var current = _uiState.value
+        check(!current.isLoading && !current.loadFailed) { "当前笔记无法使用" }
+        if (current.noteId == null) {
+            val now = System.currentTimeMillis()
+            val source = repository.upsert(
+                Note(
+                    title = current.title,
+                    body = current.body,
+                    updatedAt = now,
+                    createdAt = current.createdAt,
+                    isPinned = current.isPinned,
+                    colorKey = current.colorKey,
+                    tags = current.availableTags.filter { it.id in current.selectedTagIds },
+                    customColorArgb = current.customColorArgb
+                )
+            )
+            val sourceId = checkNotNull(source.id)
+            savedStateHandle[NOTE_ID_STATE_KEY] = sourceId
+            observeNoteLinks(sourceId)
+            current = current.copy(
+                noteId = sourceId,
+                updatedAt = source.updatedAt,
+                createdAt = source.createdAt,
+                savedVersion = current.version,
+                saveStatus = SaveStatus.SAVED
+            )
+            _uiState.value = current
+        }
+        val now = System.currentTimeMillis()
+        return repository.upsert(
+            Note(title = title.trim(), body = "", updatedAt = now, createdAt = now)
+        )
+    }
+
+    suspend fun resolveNoteLinkTarget(targetNoteId: Long): NoteLinkTargetStatus? =
+        repository.resolveNoteLinkTarget(targetNoteId)
 
     private suspend fun refreshAudioAttachments(noteId: Long) {
         _uiState.value = _uiState.value.copy(audioAttachments = repository.audioAttachments(noteId))

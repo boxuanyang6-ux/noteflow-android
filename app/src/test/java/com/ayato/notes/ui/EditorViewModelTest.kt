@@ -3,6 +3,8 @@ package com.ayato.notes.ui
 import androidx.lifecycle.SavedStateHandle
 import com.ayato.notes.data.Note
 import com.ayato.notes.data.NoteColor
+import com.ayato.notes.data.NoteLinkCandidate
+import com.ayato.notes.data.NoteLinkSyntax
 import com.ayato.notes.data.NoteUnavailableException
 import com.ayato.notes.data.NotesBackupImportSummary
 import com.ayato.notes.data.NotesBackupSnapshot
@@ -66,6 +68,23 @@ class EditorViewModelTest {
         assertEquals(repository.notes.value.single().id, viewModel.uiState.value.noteId)
         assertEquals(repository.notes.value.single().id, savedStateHandle.get<Long>(EditorViewModel.NOTE_ID_STATE_KEY))
         assertEquals(SaveStatus.SAVED, viewModel.uiState.value.saveStatus)
+    }
+
+    @Test
+    fun autoResolvedTitleReferenceIsReflectedInEditorAfterSave() = runTest(dispatcher) {
+        val target = Note(id = 200L, title = "Target", body = "Body", updatedAt = 10L, createdAt = 5L)
+        val source = Note(id = 201L, title = "Source", body = "Draft", updatedAt = 11L, createdAt = 6L)
+        repository.notes.value = listOf(target, source)
+        val editor = newEditor(initialNoteId = 201L)
+        advanceUntilIdle()
+
+        editor.onBodyChanged("See [[Target]]")
+        assertTrue(editor.flush())
+
+        val stored = repository.notes.value.single { it.id == source.id }
+        assertEquals("See [[note:200|Target]]", stored.body)
+        assertEquals(stored.body, editor.uiState.value.body)
+        assertEquals(SaveStatus.SAVED, editor.uiState.value.saveStatus)
     }
 
     @Test
@@ -635,7 +654,11 @@ class EditorViewModelTest {
                 failWrites -= 1
                 error("Simulated local database failure")
             }
-            val saved = note.copy(id = note.id ?: nextId++)
+            val candidates = notes.value.mapNotNull { candidate ->
+                candidate.id?.let { NoteLinkCandidate(it, candidate.title) }
+            }
+            val resolvedBody = NoteLinkSyntax.resolveUniqueTitleReferences(note.body, candidates)
+            val saved = note.copy(id = note.id ?: nextId++, body = resolvedBody)
             val existing = notes.value.firstOrNull { it.id == saved.id }
             if (note.id != null && existing == null) throw NoteUnavailableException(note.id)
             val stored = saved.copy(

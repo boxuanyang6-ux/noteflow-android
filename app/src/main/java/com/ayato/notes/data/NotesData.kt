@@ -185,6 +185,69 @@ interface NoteDao {
     @Query("SELECT * FROM audio_attachments WHERE id = :id LIMIT 1")
     suspend fun getAudioAttachment(id: String): AudioAttachmentEntity?
 
+    @Query(
+        """
+        SELECT link.source_note_id AS source_note_id, link.target_note_id AS target_note_id,
+            link.target_title AS target_title_at_link, source.title AS source_title,
+            target.title AS resolved_target_title, target.is_deleted AS target_is_deleted
+        FROM note_links AS link
+        LEFT JOIN notes AS source ON source.id = link.source_note_id
+        LEFT JOIN notes AS target ON target.id = link.target_note_id
+        WHERE link.source_note_id = :sourceNoteId
+        ORDER BY COALESCE(target.title, link.target_title) COLLATE NOCASE, link.target_note_id
+        """
+    )
+    fun observeOutgoingNoteLinks(sourceNoteId: Long): Flow<List<NoteLinkInfo>>
+
+    @Query(
+        """
+        SELECT link.source_note_id AS source_note_id, link.target_note_id AS target_note_id,
+            link.target_title AS target_title_at_link, source.title AS source_title,
+            target.title AS resolved_target_title, target.is_deleted AS target_is_deleted
+        FROM note_links AS link
+        INNER JOIN notes AS source ON source.id = link.source_note_id
+        LEFT JOIN notes AS target ON target.id = link.target_note_id
+        WHERE link.target_note_id = :targetNoteId AND source.is_deleted = 0
+            AND link.source_note_id != :targetNoteId
+        ORDER BY source.title COLLATE NOCASE, link.source_note_id
+        """
+    )
+    fun observeNoteBacklinks(targetNoteId: Long): Flow<List<NoteLinkInfo>>
+
+    @Query("SELECT * FROM notes WHERE is_deleted = 0 ORDER BY id")
+    suspend fun getActiveNotesForLinkCandidates(): List<NoteEntity>
+
+    @Query("SELECT * FROM note_links WHERE source_note_id = :sourceNoteId")
+    suspend fun getNoteLinksForSource(sourceNoteId: Long): List<NoteLinkEntity>
+
+    @Query("DELETE FROM note_links WHERE source_note_id = :sourceNoteId")
+    suspend fun clearNoteLinksForSource(sourceNoteId: Long)
+
+    @Insert(onConflict = OnConflictStrategy.IGNORE)
+    suspend fun insertNoteLinks(links: List<NoteLinkEntity>)
+
+    @Transaction
+    suspend fun replaceNoteLinks(sourceNoteId: Long, references: List<NoteLinkReference>) {
+        val requested = references.distinctBy(NoteLinkReference::targetNoteId).map { reference ->
+            NoteLinkEntity(sourceNoteId, reference.targetNoteId, reference.targetTitle)
+        }
+        if (getNoteLinksForSource(sourceNoteId).toSet() == requested.toSet()) return
+        clearNoteLinksForSource(sourceNoteId)
+        if (requested.isNotEmpty()) insertNoteLinks(requested)
+    }
+
+    @Query("UPDATE notes SET body = :body WHERE id = :noteId")
+    suspend fun updateImportedNoteBody(noteId: Long, body: String)
+
+    @Transaction
+    suspend fun reserveMissingLinkTargetId(): Long {
+        val reservedId = insert(
+            NoteEntity(title = "", body = "", updatedAt = 0L, createdAt = 0L, isDeleted = true)
+        )
+        check(permanentlyDelete(reservedId) == 1) { "无法保留断链 ID" }
+        return reservedId
+    }
+
     @Insert(onConflict = OnConflictStrategy.ABORT)
     suspend fun insertAudioAttachment(attachment: AudioAttachmentEntity)
 
@@ -300,17 +363,22 @@ interface NoteDao {
             if (targetName != sourceTag.name) renamedTags++
         }
 
-        val existingContent = getAllNotesForBackup().mapTo(mutableSetOf()) { localNote ->
-            noteContentKey(localNote.title, localNote.body)
+        val existingContent = linkedMapOf<NoteContentKey, Long>()
+        getAllNotesForBackup().forEach { localNote ->
+            existingContent.putIfAbsent(noteContentKey(localNote.title, localNote.body), localNote.id)
         }
         var importedNotes = 0
         var duplicateNotesSkipped = 0
         var reassignedNoteIds = 0
         val noteIdMappings = linkedMapOf<Long, Long>()
+        val linkTargetIdMappings = linkedMapOf<Long, Long>()
 
         snapshot.notes.sortedBy(NotesBackupNote::id).forEach { sourceNote ->
-            if (noteContentKey(sourceNote.title, sourceNote.body) in existingContent) {
+            val contentKey = noteContentKey(sourceNote.title, sourceNote.body)
+            val duplicateLocalId = existingContent[contentKey]
+            if (duplicateLocalId != null) {
                 duplicateNotesSkipped++
+                linkTargetIdMappings[sourceNote.id] = duplicateLocalId
                 return@forEach
             }
 
@@ -336,8 +404,25 @@ interface NoteDao {
                 insertNoteTags(mappedTagIds.distinct().map { tagId -> NoteTagCrossRef(insertedId, tagId) })
             }
             noteIdMappings[sourceNote.id] = insertedId
-            existingContent += noteContentKey(sourceNote.title, sourceNote.body)
+            linkTargetIdMappings[sourceNote.id] = insertedId
+            existingContent.putIfAbsent(contentKey, insertedId)
             importedNotes++
+        }
+
+        snapshot.notes.asSequence()
+            .flatMap { note -> NoteLinkSyntax.extract(note.body).asSequence() }
+            .map(NoteLinkReference::targetNoteId)
+            .distinct()
+            .filterNot(linkTargetIdMappings::containsKey)
+            .forEach { missingTargetId ->
+                linkTargetIdMappings[missingTargetId] = reserveMissingLinkTargetId()
+            }
+
+        snapshot.notes.sortedBy(NotesBackupNote::id).forEach { sourceNote ->
+            val insertedId = noteIdMappings[sourceNote.id] ?: return@forEach
+            val restoredBody = NoteLinkSyntax.remapTargetIds(sourceNote.body, linkTargetIdMappings)
+            updateImportedNoteBody(insertedId, restoredBody)
+            replaceNoteLinks(insertedId, NoteLinkSyntax.extract(restoredBody))
         }
 
         var skippedAttachments = 0
@@ -393,6 +478,39 @@ interface NoteDao {
         customColorArgb: Long?
     ): Int
 
+    @Transaction
+    suspend fun insertNoteWithRelationships(
+        note: NoteEntity,
+        tagIds: List<Long>,
+        linkReferences: List<NoteLinkReference>
+    ): Long {
+        val id = insert(note)
+        if (tagIds.isNotEmpty()) replaceNoteTags(id, tagIds)
+        replaceNoteLinks(id, linkReferences)
+        return id
+    }
+
+    @Transaction
+    suspend fun updateActiveNoteWithRelationships(
+        note: NoteEntity,
+        tagIds: List<Long>,
+        linkReferences: List<NoteLinkReference>
+    ): Boolean {
+        if (updateActiveContent(
+                note.id,
+                note.title,
+                note.body,
+                note.updatedAt,
+                note.colorKey,
+                note.customColorArgb
+            ) == 0
+        ) return false
+        val currentTagIds = getTagsForNote(note.id).map(TagEntity::id)
+        if (currentTagIds.toSet() != tagIds.toSet()) replaceNoteTags(note.id, tagIds)
+        replaceNoteLinks(note.id, linkReferences)
+        return true
+    }
+
     @Query("UPDATE notes SET is_pinned = :isPinned WHERE id = :id AND is_deleted = 0")
     suspend fun setPinned(id: Long, isPinned: Boolean): Int
 
@@ -414,7 +532,7 @@ interface NoteDao {
     suspend fun emptyRecycleBin(): Int
 }
 
-@Database(entities = [NoteEntity::class, TagEntity::class, NoteTagCrossRef::class, AudioAttachmentEntity::class], version = 7, exportSchema = true)
+@Database(entities = [NoteEntity::class, TagEntity::class, NoteTagCrossRef::class, AudioAttachmentEntity::class, NoteLinkEntity::class], version = 8, exportSchema = true)
 abstract class NotesDatabase : RoomDatabase() {
     abstract fun noteDao(): NoteDao
 }
@@ -468,6 +586,15 @@ val MIGRATION_6_7 = object : Migration(6, 7) {
             "CREATE TABLE IF NOT EXISTS `audio_attachments` (`id` TEXT NOT NULL, `note_id` INTEGER NOT NULL, `relative_path` TEXT NOT NULL, `file_name` TEXT NOT NULL, `mime_type` TEXT NOT NULL, `byte_count` INTEGER NOT NULL, `duration_ms` INTEGER NOT NULL, `created_at` INTEGER NOT NULL, `sha256` TEXT NOT NULL, PRIMARY KEY(`id`), FOREIGN KEY(`note_id`) REFERENCES `notes`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
         )
         connection.executeSQL("CREATE INDEX IF NOT EXISTS `index_audio_attachments_note_id` ON `audio_attachments` (`note_id`)")
+    }
+}
+
+val MIGRATION_7_8 = object : Migration(7, 8) {
+    override suspend fun migrate(connection: SQLiteConnection) {
+        connection.executeSQL(
+            "CREATE TABLE IF NOT EXISTS `note_links` (`source_note_id` INTEGER NOT NULL, `target_note_id` INTEGER NOT NULL, `target_title` TEXT NOT NULL, PRIMARY KEY(`source_note_id`, `target_note_id`), FOREIGN KEY(`source_note_id`) REFERENCES `notes`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE)"
+        )
+        connection.executeSQL("CREATE INDEX IF NOT EXISTS `index_note_links_target_note_id` ON `note_links` (`target_note_id`)")
     }
 }
 
@@ -536,6 +663,9 @@ interface NotesRepository {
     suspend fun createBackupSnapshot(): NotesBackupSnapshot
     suspend fun importBackup(snapshot: NotesBackupSnapshot): NotesBackupImportSummary
     suspend fun audioAttachments(noteId: Long): List<AudioAttachment> = emptyList()
+    fun observeOutgoingNoteLinks(sourceNoteId: Long): Flow<List<NoteLinkInfo>> = kotlinx.coroutines.flow.flowOf(emptyList())
+    fun observeNoteBacklinks(targetNoteId: Long): Flow<List<NoteLinkInfo>> = kotlinx.coroutines.flow.flowOf(emptyList())
+    suspend fun resolveNoteLinkTarget(targetNoteId: Long): NoteLinkTargetStatus? = null
     suspend fun saveAudioAttachment(noteId: Long, source: File, durationMs: Long, fileName: String): AudioAttachment =
         throw UnsupportedOperationException("语音附件存储不可用")
     suspend fun audioAttachmentFile(id: String): File? = null
@@ -580,6 +710,15 @@ class RoomNotesRepository(
 
     override suspend fun getById(id: Long): Note? =
         dao.getById(id)?.toNote(dao.getTagsForNote(id).map(TagEntity::toTag))
+
+    override fun observeOutgoingNoteLinks(sourceNoteId: Long): Flow<List<NoteLinkInfo>> =
+        dao.observeOutgoingNoteLinks(sourceNoteId)
+
+    override fun observeNoteBacklinks(targetNoteId: Long): Flow<List<NoteLinkInfo>> =
+        dao.observeNoteBacklinks(targetNoteId)
+
+    override suspend fun resolveNoteLinkTarget(targetNoteId: Long): NoteLinkTargetStatus? =
+        dao.getAnyNoteById(targetNoteId)?.let { NoteLinkTargetStatus(it.id, it.title, it.isDeleted) }
 
     override suspend fun createBackupSnapshot(): NotesBackupSnapshot {
         val snapshot = dao.createBackupSnapshot()
@@ -668,35 +807,25 @@ class RoomNotesRepository(
 
     override suspend fun upsert(note: Note): Note = pinMutex.withLock {
         require(note.customColorArgb == null || isOpaqueArgb(note.customColorArgb)) { "无效的笔记颜色" }
+        val candidates = dao.getActiveNotesForLinkCandidates().map { NoteLinkCandidate(it.id, it.title) }
+        val savedBody = NoteLinkSyntax.resolveUniqueTitleReferences(note.body, candidates)
+        val savedNote = note.copy(body = savedBody)
+        val tagIds = resolveTagIds(note.tags)
+        val linkReferences = NoteLinkSyntax.extract(savedBody)
         val noteId = note.id
         if (noteId == null) {
-            val id = dao.insert(note.toEntity())
-            val tagIds = resolveTagIds(note.tags)
-            if (tagIds.isNotEmpty()) dao.replaceNoteTags(id, tagIds)
+            val id = dao.insertNoteWithRelationships(savedNote.toEntity(), tagIds, linkReferences)
             nextPinRevision(id)
             return@withLock checkNotNull(dao.getById(id)).toNote(dao.getTagsForNote(id).map(TagEntity::toTag))
         }
 
         val existing = dao.getById(noteId) ?: throw NoteUnavailableException(noteId)
-        if (dao.updateActiveContent(
-                noteId,
-                note.title,
-                note.body,
-                note.updatedAt,
-                note.colorKey,
-                note.customColorArgb
-            ) == 0
-        ) {
+        if (!dao.updateActiveNoteWithRelationships(savedNote.toEntity(), tagIds, linkReferences)) {
             throw NoteUnavailableException(noteId)
-        }
-        val requestedTagIds = resolveTagIds(note.tags)
-        val currentTagIds = dao.getTagsForNote(noteId).map(TagEntity::id)
-        if (currentTagIds.toSet() != requestedTagIds.toSet()) {
-            dao.replaceNoteTags(noteId, requestedTagIds)
         }
         existing.copy(
             title = note.title,
-            body = note.body,
+            body = savedBody,
             updatedAt = note.updatedAt,
             colorKey = note.colorKey,
             customColorArgb = note.customColorArgb
@@ -856,7 +985,7 @@ private fun Note.toEntity() = NoteEntity(
 class NotesApplication : android.app.Application() {
     val repository: NotesRepository by lazy {
         val database = Room.databaseBuilder<NotesDatabase>(applicationContext, "ayato-notes.db")
-            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+            .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7, MIGRATION_7_8)
             .setDriver(AndroidSQLiteDriver())
             .build()
         RoomNotesRepository(database.noteDao(), File(applicationContext.filesDir, "attachments"))

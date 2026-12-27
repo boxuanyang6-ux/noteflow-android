@@ -324,6 +324,57 @@ class NotesDatabaseMigrationTest {
         }
     }
 
+    @Test
+    fun migrationFromVersionSevenPreservesNotesAndAudioAndAddsAnEmptyLinkTable() = runBlocking {
+        migrationTestHelper.createDatabase(7).use { connection ->
+            connection.executeSQL(
+                "INSERT INTO notes (id, title, body, updated_at, created_at, is_pinned, is_deleted, color_key, custom_color_argb) VALUES (71, 'Keep note', 'Stable body', 900, 100, 1, 0, 3, NULL)"
+            )
+            connection.executeSQL(
+                "INSERT INTO audio_attachments (id, note_id, relative_path, file_name, mime_type, byte_count, duration_ms, created_at, sha256) VALUES ('audio-71', 71, '71/audio-71.m4a', 'clip.m4a', 'audio/mp4', 17, 1234, 300, 'sha256')"
+            )
+        }
+
+        migrationTestHelper.runMigrationsAndValidate(8, listOf(MIGRATION_7_8)).use { connection ->
+            connection.prepare("SELECT id, title, body, updated_at, created_at, is_pinned, is_deleted FROM notes").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(71L, statement.getLong(0))
+                assertEquals("Keep note", statement.getText(1))
+                assertEquals("Stable body", statement.getText(2))
+                assertEquals(900L, statement.getLong(3))
+                assertEquals(100L, statement.getLong(4))
+                assertTrue(statement.getBoolean(5))
+                assertFalse(statement.getBoolean(6))
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT id, note_id, file_name, byte_count, duration_ms, sha256 FROM audio_attachments").use { statement ->
+                assertTrue(statement.step())
+                assertEquals("audio-71", statement.getText(0))
+                assertEquals(71L, statement.getLong(1))
+                assertEquals("clip.m4a", statement.getText(2))
+                assertEquals(17L, statement.getLong(3))
+                assertEquals(1234L, statement.getLong(4))
+                assertEquals("sha256", statement.getText(5))
+                assertFalse(statement.step())
+            }
+            connection.prepare("SELECT COUNT(*) FROM note_links").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(0L, statement.getLong(0))
+            }
+        }
+    }
+
+    @Test
+    fun migrationFromVersionSevenSupportsAnEmptyDatabase() = runBlocking {
+        migrationTestHelper.createDatabase(7).close()
+        migrationTestHelper.runMigrationsAndValidate(8, listOf(MIGRATION_7_8)).use { connection ->
+            connection.prepare("SELECT COUNT(*) FROM note_links").use { statement ->
+                assertTrue(statement.step())
+                assertEquals(0L, statement.getLong(0))
+            }
+        }
+    }
+
     private companion object {
         const val DATABASE_NAME = "noteflow-migration-test.db"
     }

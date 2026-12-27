@@ -5,16 +5,19 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import com.ayato.notes.data.Note
 import com.ayato.notes.data.NoteColor
 import com.ayato.notes.data.NoteEntity
+import com.ayato.notes.data.NoteLinkSyntax
 import com.ayato.notes.data.NotesBackupNote
 import com.ayato.notes.data.NotesDatabase
 import com.ayato.notes.data.NotesRepository
 import com.ayato.notes.data.RoomNotesRepository
 import com.ayato.notes.data.Tag
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.io.ByteArrayOutputStream
@@ -171,6 +174,184 @@ class NoteBackupRoomRoundTripTest {
         } finally {
             sourceDb.close()
             targetDb.close()
+        }
+    }
+
+    @Test
+    fun stable_note_links_keep_forward_backlinks_through_rename_delete_restore_and_permanent_delete() = runBlocking {
+        val (database, repository) = newRepository()
+        try {
+            val source = repository.upsert(Note(title = "Source", body = "Draft", createdAt = 10, updatedAt = 20))
+            val target = repository.upsert(Note(title = "Original title", body = "Target body", createdAt = 11, updatedAt = 21))
+            val sourceId = requireNotNull(source.id)
+            val targetId = requireNotNull(target.id)
+            val stableBody = "Related: ${NoteLinkSyntax.format(targetId, target.title)}"
+            repository.upsert(source.copy(body = stableBody))
+
+            var outgoing = repository.observeOutgoingNoteLinks(sourceId).first().single()
+            assertEquals(targetId, outgoing.targetNoteId)
+            assertEquals("Original title", outgoing.resolvedTargetTitle)
+            assertEquals(sourceId, repository.observeNoteBacklinks(targetId).first().single().sourceNoteId)
+
+            repository.upsert(target.copy(title = "Renamed title"))
+            outgoing = repository.observeOutgoingNoteLinks(sourceId).first().single()
+            assertEquals("Renamed title", outgoing.resolvedTargetTitle)
+            assertEquals(stableBody, repository.getById(sourceId)?.body)
+            assertEquals(targetId, repository.resolveNoteLinkTarget(targetId)?.id)
+
+            assertTrue(repository.softDelete(targetId))
+            outgoing = repository.observeOutgoingNoteLinks(sourceId).first().single()
+            assertEquals(true, outgoing.targetIsDeleted)
+            assertEquals(true, repository.resolveNoteLinkTarget(targetId)?.isDeleted)
+
+            assertTrue(repository.restoreDeleted(targetId))
+            outgoing = repository.observeOutgoingNoteLinks(sourceId).first().single()
+            assertEquals(false, outgoing.targetIsDeleted)
+            assertEquals(false, repository.resolveNoteLinkTarget(targetId)?.isDeleted)
+
+            assertTrue(repository.softDelete(targetId))
+            assertTrue(repository.permanentlyDelete(targetId))
+            outgoing = repository.observeOutgoingNoteLinks(sourceId).first().single()
+            assertNull(outgoing.resolvedTargetTitle)
+            assertNull(outgoing.targetIsDeleted)
+            assertNull(repository.resolveNoteLinkTarget(targetId))
+            assertEquals(sourceId, repository.observeNoteBacklinks(targetId).first().single().sourceNoteId)
+        } finally {
+            database.close()
+            attachmentRoots.forEach(File::deleteRecursively)
+            attachmentRoots.clear()
+        }
+    }
+
+    @Test
+    fun room_repository_auto_links_only_unique_existing_titles() = runBlocking {
+        val (database, repository) = newRepository()
+        try {
+            val unique = repository.upsert(Note(title = "Unique", body = "Target", createdAt = 1, updatedAt = 2))
+            repository.upsert(Note(title = "Repeated", body = "First", createdAt = 3, updatedAt = 4))
+            repository.upsert(Note(title = "repeated", body = "Second", createdAt = 5, updatedAt = 6))
+            val source = repository.upsert(
+                Note(title = "Source", body = "See [[Unique]] and [[Repeated]]", createdAt = 7, updatedAt = 8)
+            )
+
+            assertEquals(
+                "See ${NoteLinkSyntax.format(requireNotNull(unique.id), "Unique")} and [[Repeated]]",
+                source.body
+            )
+            assertEquals(
+                listOf(unique.id),
+                repository.observeOutgoingNoteLinks(requireNotNull(source.id)).first().map { it.targetNoteId }
+            )
+        } finally {
+            database.close()
+            attachmentRoots.forEach(File::deleteRecursively)
+            attachmentRoots.clear()
+        }
+    }
+
+    @Test
+    fun actual_zip_restore_remaps_stable_target_ids_when_both_note_ids_conflict() = runBlocking {
+        val (sourceDb, sourceRepository) = newRepository()
+        val (targetDb, targetRepository) = newRepository()
+        try {
+            val sourceTarget = sourceRepository.upsert(Note(title = "Linked target", body = "Target body", createdAt = 1, updatedAt = 2))
+            val sourceNote = sourceRepository.upsert(Note(title = "Source note", body = "Draft", createdAt = 3, updatedAt = 4))
+            sourceRepository.upsert(
+                sourceNote.copy(body = NoteLinkSyntax.format(requireNotNull(sourceTarget.id), sourceTarget.title))
+            )
+            val zip = ByteArrayOutputStream().also { NoteBackupTransfer.writeArchive(it, sourceRepository) }.toByteArray()
+
+            val localConflict = targetRepository.upsert(Note(title = "Local conflict", body = "Keep this", createdAt = 5, updatedAt = 6))
+            assertEquals(sourceTarget.id, localConflict.id)
+            val result = NoteBackupTransfer.restoreArchive(zip, targetRepository)
+
+            assertEquals(2, result.importedNotes)
+            assertEquals(2, result.reassignedNoteIds)
+            assertEquals("Local conflict", targetRepository.getById(requireNotNull(localConflict.id))?.title)
+            val imported = targetRepository.createBackupSnapshot().notes
+            val importedTarget = imported.single { it.title == "Linked target" }
+            val importedSource = imported.single { it.title == "Source note" }
+            assertEquals(2L, importedTarget.id)
+            assertEquals(3L, importedSource.id)
+            assertEquals(NoteLinkSyntax.format(importedTarget.id, "Linked target"), importedSource.body)
+            val outgoing = targetRepository.observeOutgoingNoteLinks(importedSource.id).first().single()
+            assertEquals(importedTarget.id, outgoing.targetNoteId)
+            assertEquals("Linked target", outgoing.resolvedTargetTitle)
+        } finally {
+            sourceDb.close()
+            targetDb.close()
+            attachmentRoots.forEach(File::deleteRecursively)
+            attachmentRoots.clear()
+        }
+    }
+
+    @Test
+    fun zip_restore_maps_link_targets_to_existing_duplicate_notes_instead_of_a_conflicting_id() = runBlocking {
+        val (sourceDb, sourceRepository) = newRepository()
+        val (targetDb, targetRepository) = newRepository()
+        try {
+            val sourceTarget = sourceRepository.upsert(Note(title = "Same target", body = "Same body", createdAt = 1, updatedAt = 2))
+            val source = sourceRepository.upsert(Note(title = "Source", body = "Draft", createdAt = 3, updatedAt = 4))
+            sourceRepository.upsert(source.copy(body = NoteLinkSyntax.format(requireNotNull(sourceTarget.id), sourceTarget.title)))
+            val zip = ByteArrayOutputStream().also { NoteBackupTransfer.writeArchive(it, sourceRepository) }.toByteArray()
+
+            val existingDuplicate = targetRepository.upsert(Note(title = "Same target", body = "Same body", createdAt = 90, updatedAt = 91))
+            val result = NoteBackupTransfer.restoreArchive(zip, targetRepository)
+
+            assertEquals(1, result.importedNotes)
+            assertEquals(1, result.duplicateNotesSkipped)
+            val restoredSource = targetRepository.createBackupSnapshot().notes.single { it.title == "Source" }
+            assertEquals(NoteLinkSyntax.format(requireNotNull(existingDuplicate.id), "Same target"), restoredSource.body)
+            val outgoing = targetRepository.observeOutgoingNoteLinks(restoredSource.id).first().single()
+            assertEquals(existingDuplicate.id, outgoing.targetNoteId)
+            assertEquals("Same target", outgoing.resolvedTargetTitle)
+        } finally {
+            sourceDb.close()
+            targetDb.close()
+            attachmentRoots.forEach(File::deleteRecursively)
+            attachmentRoots.clear()
+        }
+    }
+
+    @Test
+    fun zip_restore_keeps_permanently_broken_link_from_binding_to_local_id_collision() = runBlocking {
+        val (sourceDb, sourceRepository) = newRepository()
+        val (targetDb, targetRepository) = newRepository()
+        try {
+            val sourceNote = sourceRepository.upsert(Note(title = "Source", body = "Draft", createdAt = 1, updatedAt = 2))
+            val deletedTarget = sourceRepository.upsert(Note(title = "Deleted target", body = "Gone", createdAt = 3, updatedAt = 4))
+            sourceRepository.upsert(
+                sourceNote.copy(body = NoteLinkSyntax.format(requireNotNull(deletedTarget.id), deletedTarget.title))
+            )
+            assertTrue(sourceRepository.softDelete(requireNotNull(deletedTarget.id)))
+            assertTrue(sourceRepository.permanentlyDelete(requireNotNull(deletedTarget.id)))
+            val zip = ByteArrayOutputStream().also { NoteBackupTransfer.writeArchive(it, sourceRepository) }.toByteArray()
+
+            targetRepository.upsert(Note(title = "Local one", body = "Keep one", createdAt = 5, updatedAt = 6))
+            val collision = targetRepository.upsert(Note(title = "Unrelated local", body = "Keep two", createdAt = 7, updatedAt = 8))
+            assertEquals(deletedTarget.id, collision.id)
+
+            val result = NoteBackupTransfer.restoreArchive(zip, targetRepository)
+            assertEquals(1, result.importedNotes)
+            assertEquals(1, result.reassignedNoteIds)
+            val restored = targetRepository.createBackupSnapshot().notes.single { it.title == "Source" }
+            val remappedLink = NoteLinkSyntax.extract(restored.body).single()
+            assertNotEquals(collision.id, remappedLink.targetNoteId)
+            assertTrue(remappedLink.targetNoteId > requireNotNull(collision.id))
+
+            val outgoing = targetRepository.observeOutgoingNoteLinks(requireNotNull(restored.id)).first().single()
+            assertEquals(remappedLink.targetNoteId, outgoing.targetNoteId)
+            assertEquals("Deleted target", outgoing.targetTitleAtLink)
+            assertNull(outgoing.resolvedTargetTitle)
+            assertNull(outgoing.targetIsDeleted)
+
+            val future = targetRepository.upsert(Note(title = "Future note", body = "New ID", createdAt = 9, updatedAt = 10))
+            assertTrue(requireNotNull(future.id) > remappedLink.targetNoteId)
+        } finally {
+            sourceDb.close()
+            targetDb.close()
+            attachmentRoots.forEach(File::deleteRecursively)
+            attachmentRoots.clear()
         }
     }
 

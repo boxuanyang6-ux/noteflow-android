@@ -8,6 +8,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.withStyle
+import com.ayato.notes.data.NoteLinkSyntax
 import java.net.URI
 import java.util.ArrayDeque
 
@@ -210,21 +211,27 @@ internal object MarkdownDocumentParser {
 }
 
 internal fun inlineMarkdownAnnotatedString(markdown: String, linkColor: Color = Color(0xFF1565C0)): AnnotatedString {
-    val tokenPattern = Regex("\\*\\*(.+?)\\*\\*|~~(.+?)~~|(?<!\\*)\\*([^*\\n]+)\\*(?!\\*)|(?<!_)_([^_\\n]+)_(?!_)|`([^`\\n]+)`|\\[([^\\]]+)]\\(([^)\\s]+)\\)")
+    val tokenPattern = Regex("\\[\\[note:([1-9]\\d*)\\|([^\\]\\r\\n]*)]]|\\*\\*(.+?)\\*\\*|~~(.+?)~~|(?<!\\*)\\*([^*\\n]+)\\*(?!\\*)|(?<!_)_([^_\\n]+)_(?!_)|`([^`\\n]+)`|\\[([^\\]]+)]\\(([^)\\s]+)\\)")
     return buildAnnotatedString {
         var cursor = 0
         tokenPattern.findAll(markdown).forEach { match ->
             append(markdown.substring(cursor, match.range.first))
             val groups = match.groups
             when {
-                groups[1] != null -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(groups[1]!!.value) }
-                groups[2] != null -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { append(groups[2]!!.value) }
-                groups[3] != null -> withStyle(SpanStyle(fontStyle = androidx.compose.ui.text.font.FontStyle.Italic)) { append(groups[3]!!.value) }
-                groups[4] != null -> withStyle(SpanStyle(fontStyle = androidx.compose.ui.text.font.FontStyle.Italic)) { append(groups[4]!!.value) }
-                groups[5] != null -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = Color(0x1F808080))) { append(groups[5]!!.value) }
-                groups[6] != null -> {
-                    val label = groups[6]!!.value
-                    val safeUrl = safeExternalMarkdownUrl(groups[7]!!.value)
+                groups[1] != null -> {
+                    val linkStart = length
+                    append(groups[2]!!.value)
+                    addStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline), linkStart, length)
+                    addStringAnnotation("NOTE_ID", groups[1]!!.value, linkStart, length)
+                }
+                groups[3] != null -> withStyle(SpanStyle(fontWeight = FontWeight.Bold)) { append(groups[3]!!.value) }
+                groups[4] != null -> withStyle(SpanStyle(textDecoration = TextDecoration.LineThrough)) { append(groups[4]!!.value) }
+                groups[5] != null -> withStyle(SpanStyle(fontStyle = androidx.compose.ui.text.font.FontStyle.Italic)) { append(groups[5]!!.value) }
+                groups[6] != null -> withStyle(SpanStyle(fontStyle = androidx.compose.ui.text.font.FontStyle.Italic)) { append(groups[6]!!.value) }
+                groups[7] != null -> withStyle(SpanStyle(fontFamily = FontFamily.Monospace, background = Color(0x1F808080))) { append(groups[7]!!.value) }
+                groups[8] != null -> {
+                    val label = groups[8]!!.value
+                    val safeUrl = safeExternalMarkdownUrl(groups[9]!!.value)
                     val linkStart = length
                     append(label)
                     addStyle(SpanStyle(color = linkColor, textDecoration = TextDecoration.Underline), linkStart, length)
