@@ -7,10 +7,13 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.Uri
 import android.os.Build
 import android.provider.Settings
 import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.annotation.RequiresApi
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -140,6 +143,11 @@ import com.ayato.notes.data.PinChange
 import com.ayato.notes.data.PinChangeResult
 import com.ayato.notes.data.Tag
 import com.ayato.notes.data.NotesRepository
+import com.ayato.notes.transfer.NoteFileFormat
+import com.ayato.notes.transfer.NoteFileTransfer
+import com.ayato.notes.transfer.NoteImportResult
+import com.ayato.notes.transfer.NoteTransferDocument
+import com.ayato.notes.transfer.NoteTransferException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.collect
@@ -390,6 +398,81 @@ fun NotesRoot(
     val searchListState = rememberLazyListState()
     val snackbarHostState = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
+    var pendingExport by remember { mutableStateOf<NoteTransferDocument?>(null) }
+
+    fun completeExport(uri: Uri?, format: NoteFileFormat) {
+        val document = pendingExport
+        pendingExport = null
+        if (uri == null) return
+        if (document == null) {
+            scope.launch { snackbarHostState.showSnackbar("导出信息已失效，请重新选择格式。") }
+            return
+        }
+        scope.launch {
+            try {
+                NoteFileTransfer.exportDocument(context, uri, format, document)
+                snackbarHostState.showSnackbar("已导出为 ${format.label} 文件。")
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                snackbarHostState.showSnackbar(
+                    (error as? NoteTransferException)?.userMessage ?: "导出失败，请检查所选位置后重试。"
+                )
+            }
+        }
+    }
+
+    val markdownExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(NoteFileFormat.MARKDOWN.mimeType)
+    ) { uri -> completeExport(uri, NoteFileFormat.MARKDOWN) }
+    val textExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(NoteFileFormat.TEXT.mimeType)
+    ) { uri -> completeExport(uri, NoteFileFormat.TEXT) }
+    val jsonExportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(NoteFileFormat.JSON.mimeType)
+    ) { uri -> completeExport(uri, NoteFileFormat.JSON) }
+    val importLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            scope.launch {
+                try {
+                    when (val result = NoteFileTransfer.importDocument(context, uri, repository)) {
+                        is NoteImportResult.Imported -> snackbarHostState.showSnackbar("笔记已导入。")
+                        is NoteImportResult.DuplicateSkipped -> snackbarHostState.showSnackbar(
+                            "检测到相同内容，已跳过导入；本地笔记“${result.existingTitle.take(32)}”已保留。"
+                        )
+                    }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (error: Exception) {
+                    snackbarHostState.showSnackbar(
+                        (error as? NoteTransferException)?.userMessage ?: "导入失败，请检查所选文件后重试。"
+                    )
+                }
+            }
+        }
+    }
+
+    fun launchExport(format: NoteFileFormat, document: NoteTransferDocument) {
+        pendingExport = document
+        val fileName = NoteFileTransfer.suggestedFileName(document.title, format)
+        try {
+            when (format) {
+                NoteFileFormat.MARKDOWN -> markdownExportLauncher.launch(fileName)
+                NoteFileFormat.TEXT -> textExportLauncher.launch(fileName)
+                NoteFileFormat.JSON -> jsonExportLauncher.launch(fileName)
+            }
+        } catch (error: Exception) {
+            pendingExport = null
+            scope.launch {
+                snackbarHostState.showSnackbar(
+                    "无法打开系统保存窗口：${error.message?.takeIf(String::isNotBlank) ?: "请重试。"}"
+                )
+            }
+        }
+    }
+
     val pinSnackbarController = remember(scope, snackbarHostState) {
         PinSnackbarController(scope, snackbarHostState)
     }
@@ -537,6 +620,7 @@ fun NotesRoot(
                 AppScreen.NOTES -> NotesListScreen(
                     viewModel = notesViewModel,
                     motionEnabled = motionEnabled,
+                    onImport = { importLauncher.launch(NoteFileFormat.supportedMimeTypes) },
                     onSearch = { currentScreen = AppScreen.SEARCH },
                     onOpenTrash = { currentScreen = AppScreen.RECYCLE_BIN },
                     onManageTags = { currentScreen = AppScreen.TAG_MANAGER },
@@ -614,7 +698,8 @@ fun NotesRoot(
                         },
                         onDeleteFailed = {
                             scope.launch { snackbarHostState.showSnackbar("删除失败，请重试") }
-                        }
+                        },
+                        onExportRequested = { format, document -> launchExport(format, document) }
                     )
                 }
             }
@@ -632,6 +717,7 @@ fun NotesRoot(
 private fun NotesListScreen(
     viewModel: NotesViewModel,
     motionEnabled: Boolean,
+    onImport: () -> Unit,
     onSearch: () -> Unit,
     onOpenTrash: () -> Unit,
     onManageTags: () -> Unit,
@@ -682,6 +768,10 @@ private fun NotesListScreen(
                 TopAppBar(
                     title = { Text("笔记", style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.SemiBold) },
                     actions = {
+                        TextButton(
+                            onClick = onImport,
+                            modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
+                        ) { Text("导入") }
                         IconButton(
                             onClick = onOpenTrash,
                             modifier = Modifier.sizeIn(minWidth = 48.dp, minHeight = 48.dp)
@@ -1618,11 +1708,13 @@ private fun EditorScreen(
     onBack: () -> Unit,
     onDeleted: (Note) -> Unit,
     onDeleteFailed: () -> Unit,
-    onPinRequested: (Boolean) -> Unit
+    onPinRequested: (Boolean) -> Unit,
+    onExportRequested: (NoteFileFormat, NoteTransferDocument) -> Unit
 ) {
     val state by viewModel.uiState.collectAsStateWithLifecycle()
     val scope = rememberCoroutineScope()
     var menuExpanded by remember { mutableStateOf(false) }
+    var exportDialogVisible by rememberSaveable(state.noteId) { mutableStateOf(false) }
     LaunchedEffect(state.noteId) {
         state.noteId?.let(onNoteIdAvailable)
     }
@@ -1739,6 +1831,15 @@ private fun EditorScreen(
                 val current = bodyFieldValue.text
                 val updated = ChecklistText.appendItem(current)
                 applyEdit(MarkdownEditResult(updated, updated.length, updated.length))
+            }
+
+            fun requestExport(format: NoteFileFormat) {
+                val document = NoteTransferDocument(state.title, bodyFieldValue.text)
+                exportDialogVisible = false
+                scope.launch {
+                    viewModel.flush()
+                    onExportRequested(format, document)
+                }
             }
 
             LazyColumn(
@@ -1877,6 +1978,7 @@ private fun EditorScreen(
                             }
                             context.startActivity(Intent.createChooser(sendIntent, "分享笔记"))
                         }
+                        Tool("导出") { exportDialogVisible = true }
                     }
                 }
                 if (!previewMode) {
@@ -1958,6 +2060,29 @@ private fun EditorScreen(
                         )
                     }
                 }
+            }
+            if (exportDialogVisible) {
+                AlertDialog(
+                    onDismissRequest = { exportDialogVisible = false },
+                    title = { Text("导出笔记") },
+                    text = {
+                        Column {
+                            Text("选择格式，然后在系统文件选择器中选择保存位置。")
+                            TextButton(onClick = { requestExport(NoteFileFormat.MARKDOWN) }) {
+                                Text("Markdown（.md）")
+                            }
+                            TextButton(onClick = { requestExport(NoteFileFormat.TEXT) }) {
+                                Text("TXT（.txt）")
+                            }
+                            TextButton(onClick = { requestExport(NoteFileFormat.JSON) }) {
+                                Text("JSON（.json）")
+                            }
+                        }
+                    },
+                    confirmButton = {
+                        TextButton(onClick = { exportDialogVisible = false }) { Text("取消") }
+                    }
+                )
             }
         }
     }
